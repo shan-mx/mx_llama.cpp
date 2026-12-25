@@ -1737,7 +1737,7 @@ static int so_attn_chunks(const int n_rows, const int n_batches, const int attn_
         // two blocks fit on an SM, but more chunks also mean more partial sums to write and add up
         const int ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
         const int blocks = ref_groups*n_batches >= 6*blocks_1w ? blocks_2w : blocks_1w;
-        return std::max(1, std::min(n_batches, blocks/ref_groups));
+        return std::max(1, std::min(n_batches, std::max(5, blocks/ref_groups)));
     }
     // W=16 uses one block per SM; scale decode/concurrency chunks with actual device SM count
     // (82 SMs on RTX 3090 -> 20/164, 128 SMs on RTX 4090 -> 32/256).

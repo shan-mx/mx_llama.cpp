@@ -1902,6 +1902,19 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        {
+            // for models with a sliding window (Muse Glimmer): a chat that was dropped from the cache is read again from
+            // its last usable checkpoint, so keep chats that share a system prompt. GLIMMER_CHAT_CACHE=0: llama.cpp's rules
+            const char * env = getenv("GLIMMER_CHAT_CACHE");
+            const bool keep_shared = n_swa > 0 && !(env && atoi(env) == 0);
+
+            slot_sched.keep_shared = keep_shared;
+            if (prompt_cache) {
+                prompt_cache->keep_shared = keep_shared;
+                SRV_INF("chat cache rules for shared system prompts: %s\n", keep_shared ? "on" : "off");
+            }
+        }
+
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
@@ -2368,6 +2381,14 @@ private:
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;
+                break;
+            }
+        }
+        slot.prompt.n_first = -1;
+        for (const auto & span : task.params.message_spans.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                slot.prompt.n_first = (int32_t) (span.pos + span.len);
+            } else if (slot.prompt.n_first >= 0) {
                 break;
             }
         }
@@ -3112,12 +3133,17 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // keep_shared: the oldest one covers the system prompt, new chats and compacted chats start from it
+            auto it_old = slot.prompt.checkpoints.begin();
+            if (slot_sched.keep_shared && params_base.n_ctx_checkpoints > 2) {
+                ++it_old;
+            }
+            const auto & cur = **it_old;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it_old);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate

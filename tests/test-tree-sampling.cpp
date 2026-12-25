@@ -1,6 +1,7 @@
 // statistical test of draft tree verification: text generated with trees has the distribution of plain sampling
 // uses the real tree builder, the real acceptance and the commit by cell on a tiny random muse-glimmer (vocab 128, top-k 5)
 // usage: test-tree-sampling [trials=100000] [N=8] [fitted=1] [break=0]   break=1: control with a wrong q, has to fail
+// env TREE_PAD=n: the tree builder sees n more tokens of context (SPEC_TREE_GROW depends on its length)
 #define main archs_main
 #include "test-llama-archs.cpp"
 #undef main
@@ -15,6 +16,11 @@ int main(int argc, char ** argv) {
     const int  N        = argc > 2 ? atoi(argv[2]) : 8;
     const bool fitted   = argc > 3 ? atoi(argv[3]) : true;
     const bool broken   = argc > 4 ? atoi(argv[4]) : false;
+
+    std::vector<llama_token> pad(getenv("TREE_PAD") ? std::max(0, atoi(getenv("TREE_PAD"))) : 0);
+    for (size_t i = 0; i < pad.size(); ++i) {
+        pad[i] = 1000 + (llama_token) i; // none of them occurs in the text
+    }
 
     llama_log_set([](ggml_log_level l, const char * t, void *) { if (l >= GGML_LOG_LEVEL_WARN && l != GGML_LOG_LEVEL_CONT) { fputs(t, stderr); } }, nullptr);
     init_normal_pool(1234, 0.3f);
@@ -117,7 +123,9 @@ int main(int argc, char ** argv) {
                 }
             }
             opt.entropy = uni(rng);
-            builder.set_history(hist, last);
+            std::vector<llama_token> seen = pad; // what the builder takes for the context
+            seen.insert(seen.end(), hist.begin(), hist.end());
+            builder.set_history(seen, last);
             auto tree = builder.build({ lat.data(), (size_t) K*(K + 1), n_rows, K }, opt, [&](const auto &, int32_t, const llama_token *, const float * q, int32_t n) {
                 double u = uni(rng);
                 int32_t res = -1;

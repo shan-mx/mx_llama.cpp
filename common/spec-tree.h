@@ -43,6 +43,9 @@ struct common_draft_tree_builder {
         // env SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than
         // this chance. The decision is made before that node is drawn, so it does not touch the losslessness
         float   grow[3]   = { 0.0f, 0.0f, 0.0f };
+        // optional 4th number of SPEC_TREE_GROW: the first chance at a context of 128k tokens, rising linearly from 16k.
+        // Attention makes each further node cost more there: 8 -> 16 nodes takes 1.5 ms at 16k and 4.5 ms at 128k
+        float   grow_128k = -1.0f; // < 0: same at every length
         int32_t depth_max = 99;
         bool    draw      = true;  // false: fixed candidates only (greedy targets)
         bool    fitted    = true;  // env SPEC_TREE_FIT: fitted probabilities, false: lattice softmax and a small table
