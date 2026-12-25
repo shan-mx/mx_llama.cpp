@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../backend-feature.h"
 
 #include <array>
 #include <cstddef>
@@ -100,8 +101,6 @@ static inline std::string var_to_str(const std::array<T, N> & x) {
 #define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
 
 bool ggml_is_view_op(enum ggml_op op);
-
-bool backend_has_feature(ggml_backend_t backend, const char * feature_name);
 
 enum test_mode {
     MODE_TEST,
@@ -294,7 +293,7 @@ const char * test_group_name(test_group group);
 
 // when adding a ggml op: list it here if its tests belong in a group other than TEST_GROUP_OTHER,
 // then update the count
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
 
 test_group test_op_group(ggml_op op);
 
