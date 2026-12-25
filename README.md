@@ -8,12 +8,16 @@ An RTX 4090 (`sm_89`, 24 GB VRAM) specialized fork of [ggml-org/llama.cpp](https
 
 ## Highlights
 
-- **GSQ-RCO Mixed-Precision `sm_89` Decode (`mmq-few.cu` + `fusion.cu`)**:
-  - Native few-row INT8 MMA decoders (`ncg=1..4`, up to 32 draft tokens) for all 12 GSQ-RCO quant types (`IQ3_S`, `IQ3_XXS`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `Q4_K`, `Q8_0`) with SMEM-staged grid LUTs, streaming `y` (`__ldg`), 4-blocks/SM `__launch_bounds__` occupancy tuning + 100 KB SMEM carveout, and 16-byte `LDG.128` paired sub-block loads.
-  - Thin `Q8_0` Split-K kernel (accelerates `attn_k`/`attn_v` `6656×256` across 128 SMs), sibling `mmq-few` activation quantization reuse (`attn_q+k+v+gate` and `ffn_gate+ffn_up`), universal fused Rank-1 LoRA (`k_lora_r1_dot` + `k_lora_r1_axpy_add`), and `IQ4_XS` DFlash-2 shortlist partial LM-head (`dflash2.cu`, zero acceptance degradation).
-- **GSQ-RCO `sm_89` High-Throughput Prefill (`gsq-prefill.cuh`)**:
-  - 64×128 (`128` threads, `2 blocks/SM`, 20–26 KB SMEM) cooperative decode-to-SMEM + `ldmatrix.x4` + `m16n8k32.s8.s8` prefill kernels for 7 GSQ-RCO types (`IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS` — covering **90.1%** of Muse 30B `GSQ-RCO IQ3_S` FLOPs).
-  - Reuses per-256-element INT8 activations (`u4_quantize_p2`) to cut per-sub-block FP32 scaling overhead by 8×; `Q3_K` hits **342 TOPS** (+52% over stock MMQ), `IQ3_S`/`IQ3_XXS`/`IQ2_S`/`IQ2_XXS`/`IQ4_XS` hit **295–312 TOPS** (+29–35%).
+- **Zero-VRAM In-Place Lane-SOA Repacking & Full-Chain Fusion (`gsq-repack.cu` + `smallops.cu` + `fusion.cu`)**:
+  - **Zero-extra-VRAM in-place GPU repacking** (exact byte count per 16×256 tile, prepared prior to CUDA Graph capture and evicted on buffer free) for **9 GSQ-RCO quant types** (`IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS` — covering **98.0%** of Muse 30B `GSQ-RCO IQ3_S`), plus **zero-repack `Q8_0` `p2` Split-K** (`ne01 <= 512, N <= 32`) for thin Attention K/V projections.
+  - **Zero-SMEM `ld.global.cs` software-pipelined INT32 decode kernels (`N = 1..32`)**: unified per-256 INT8 activations (`u4_act_p2`), 1-unit-ahead prefetch, `__byte_perm` pre-scaling for `Q3_K`/`Q2_K`, and shape-adaptive `(nw, nv)` launch tuning (`2×2` for FFN gate/up/down, `2×1` @ 6 blocks/SM for Attention Q/gate/out, `4×1` for small layers).
+  - **Full-chain fusion matching `Q4_U`**:
+    - `smallops_norm_add_norm_p2 -> attn_q + attn_k(Q8_0) + attn_v(Q8_0) + attn_gate` (fuses 45/52 Attention norms) & `ffn_gate + ffn_up` (fuses 49/52 FFN norms);
+    - `smallops_attn_combine_p2 -> attn_output + Rank-1 LoRA epilogue` (fuses 49/52 Attention outputs);
+    - `gsq_swiglu_quantize_p2 -> ffn_down + Rank-1 LoRA epilogue` (fuses all 52/52 FFN down layers, **870 GB/s** effective bandwidth, eliminating 19968×N FP32 `ffn_swiglu` round-trips).
+  - **Unified 64×128 `sm_89` INT8-MMA Prefill (`N >= 33`)**: cooperative repacked-tile decode to SMEM + `ldmatrix.x4` + `m16n8k32.s8.s8` with built-in Rank-1 LoRA epilogue (`Q2_K` **392.5 TOPS**, `Q3_K` **350.7 TOPS**, `Q4_K` **333.5 TOPS**, `IQ4_XS`/`IQ2_XXS`/`IQ3_S`/`IQ3_XXS` **294–320 TOPS**).
+- **GSQ-RCO Fallback `mmq-few.cu` & `gsq-prefill.cuh`**:
+  - Native few-row INT8 MMA decoders (`ncg=1..4`) for all 12 quant types (including `IQ1_S`/`IQ1_M`/`Q8_0` & unaligned tensors), plus `IQ4_XS` DFlash-2 shortlist partial LM-head (`dflash2.cu`, ~986 GB/s on `output.weight`, zero acceptance loss).
 - **`Q4_U` / DFlash-2 & Long-Context Serving Suite**:
   - `GLIMMER_SM89_U4` & `GLIMMER_SM89_ATTN` 128-SM occupancy tuning + `ld.global.cs` L2 preservation for 39-layer SWA KV cache.
   - OPT2 CUDA Graph stability (stepped KV padding + load-time BF16→Q8_0 compression of DFlash-2 `conv_proj`).
@@ -26,10 +30,11 @@ Measured warm-state on **Muse Glimmer 1.5 30B GSQ-RCO** + Unsloth `dflash-Muse-G
 | Model | G5 Greedy | T5 Temp=1.0 | Burst (500 tok) | 12.9K Prefill | 27.5K Prefill (3/3 Needles) | 27.5K Decode | 2-Slot Concurrency | Peak VRAM (512K KV) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **GSQ-RCO `IQ3_S` (Baseline)** | 220.7 tok/s (24.19 ms/step) | 200.0 tok/s (24.18 ms/step) | 757.8 tok/s | ~3,350 tok/s | 3,396 tok/s (3/3) | ~370 tok/s | — | 21.2 GiB |
-| **GSQ-RCO `IQ3_S` (`llama.cpp-4090`)** | **297.8 tok/s (19.35 ms/step)** | **258.0 tok/s (19.59 ms/step)** | **802.8 tok/s** | **4,308 tok/s** | **4,427 tok/s (3/3)** | **492.4 tok/s** | **231.7 tok/s** | **21.3 GiB** (2.8 GiB free) |
-| **GSQ-RCO `IQ3_XXS` (`llama.cpp-4090`)** | **279.1 tok/s (19.39 ms/step)** | — | — | — | **4,200 tok/s (3/3)** | **438.4 tok/s** | — | **20.5 GiB** (3.6 GiB free) |
+| **GSQ-RCO `IQ3_S` (Milestone 1, `mmq-few`)** | 297.8 tok/s (19.35 ms/step) | 258.0 tok/s (19.59 ms/step) | 802.8 tok/s (21.44 ms/step) | 4,308 tok/s | 4,427 tok/s (3/3) | 492.4 tok/s | 231.7 tok/s | 20.8 GiB (2.8 GiB free) |
+| **GSQ-RCO `IQ3_S` (`gsq-repack` + Full Fusion)** | **304.1 tok/s (16.72 ms/step)** | **321.1 tok/s (16.08 ms/step)** | **1,038.8 tok/s (16.57 ms/step)** | **4,914 tok/s** | **4,844 tok/s (3/3)** | **533.4 tok/s** | **290.0 tok/s** | **18.7 GiB** (**4.9 GiB free**) |
+| **GSQ-RCO `IQ3_XXS` (`gsq-repack` + Full Fusion)** | **325.9 tok/s (16.08 ms/step)** | — | — | — | **4,441 tok/s (3/3)** | **498.0 tok/s** | — | **17.9 GiB** (**5.7 GiB free**) |
 
-Cold-L2 single-op (`M=19968 × K=6656`, ≥160 MB ring): `Q3_K` **342.1 TOPS**, `IQ2_XXS` **312.0 TOPS**, `IQ4_XS` **310.2 TOPS**, `IQ3_XXS` **296.5 TOPS**, `IQ3_S` **295.9 TOPS**, `IQ2_S` **295.0 TOPS**, `IQ2_XS` **284.3 TOPS** at `N=1024`; `test-backend-ops` **291/291** passed + 7/7 CPU-vs-CUDA prefill NMSE verified (`4.7e-15`–`2.8e-5`).
+Verification: `verify_gsq_repack` **68/68 PASS** (all 9 repacked types × 7 batch sizes `N=1..192` + `Q8_0` `p2` Split-K `N=1..32`, `NMSE = 4.3e-5–9.8e-5`, CUDA Graph `run1_vs_2 = 0.0`), `test-backend-ops` **291/291 PASS**, `verify_gsq_prefill` **7/7 PASS**, and identical DFlash-2 acceptance (`T5 acc = 0.231`, `Burst mean_len = 17.21`).
 
 ## Quick Start
 
