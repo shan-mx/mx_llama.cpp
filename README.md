@@ -1,103 +1,65 @@
-# llama.cpp
+# llama.cpp-4090
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+An RTX 4090 (`sm_89`, 24 GB VRAM) specialized fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), built on top of [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo).
 
-<div align="center">
+> **Scope:** Dedicated `sm_89` CUDA kernel & serving optimizations targeting single RTX 4090 24 GB deployments — currently focused on **Muse Glimmer 1.5 30B + DFlash-2** (`Q4_U` / Meta INT4 & Unsloth, plus active work on **ISTA-DASLab GSQ-RCO IQ3** mixed-precision kernels). All other models run through standard `llama.cpp`.
 
-<b>LLM inference in C/C++</b>
+## Highlights
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+- **RTX 4090 (`sm_89`, 128-SM, 72 MiB L2) tuned `Q4_U` decode & attention**:
+  - `GLIMMER_SM89_U4` & `GLIMMER_SM89_ATTN` 128-SM occupancy tuning + `ld.global.cs` L2 preservation for 39-layer SWA KV cache.
+  - Up to **314–351 tok/s** (Temp=1.0 / Greedy) single-stream decode (**92.6%** of measured DRAM bandwidth at 11,501 MHz) with 512K `q8_0` KV context.
+- **OPT2 (CUDA Graph stability + DFlash-2 `conv_proj` Q8_0)**:
+  - Stepped KV padding eliminates periodic CUDA Graph recaptures; load-time BF16→Q8_0 compression of DFlash-2 `conv_proj` saves 112 MiB VRAM and improves 2-slot concurrency & 60K long-context decode.
+- **OPT3-V2 `sm_89` W4A8 S8-LOP3 Prefill (`u4-prefill.cuh`)**:
+  - Zero-spill 4-stage `cp.async` pipeline + 1-op `LOP3` nibble unpack feeding `m16n8k32.s8.s8` Tensor Cores + fused `smallops_norm_add_norm_p2` / `smallops_attn_combine_p2` (zero FP32 round-trips) + split Rank-1 LoRA epilogue.
+  - **~5.3K tok/s** 20K prefill (+30–36% over baseline, 3/3 needle recall at 20K & 60K).
+- **Direct I/O (`--load-mode dio`) + Unsloth `Q4_U` support**:
+  - Zero page-cache pollution on cold loads; supports uniform `sc != 1` blocks (Unsloth DFlash-2 drafter).
+- **In Progress — GSQ-RCO IQ3 `sm_89` acceleration**:
+  - Native `sm_89` mixed-precision kernels for [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (9.94–10.75 GB on GPU, BF16-quantized, avoiding Meta QAT INT4 KLD drift).
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+## Quick Start
 
-</div>
+### Option 1: Prebuilt Binaries (GitHub Releases)
 
-## Description
-
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
-
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
+Download the latest `llama.cpp-4090-*-linux-x64-sm89-cu13.5.tar.gz` from [Releases](https://github.com/shan-mx/llama.cpp-4090/releases), extract, and run:
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+LD_LIBRARY_PATH=. \
+SPEC_TREE_N=32 SPEC_TREE_GROW=0.01,0.03,0.06 \
+GLIMMER_MASK_FREE=1 GLIMMER_SM89_U4=1 GLIMMER_SM89_ATTN=1 \
+GLIMMER_U4_SWIGLU=4 GLIMMER_U4_LORA=2 GLIMMER_U4_SMALL=2 GLIMMER_U4_CS=1 \
+GLIMMER_S1_TARGET=1024 \
+./llama-server \
+  -m /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --model-draft /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 15 \
+  -ngl 999 -ngld 999 -fa on -np 2 --kv-unified -c 524288 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --temp 1.0 --top-p 0.95 --top-k 64 --jinja \
+  --load-mode dio --fit off --no-warmup \
+  -b 2048 -ub 1024
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+*(Note: when running non-uniform GGUF quants such as `GSQ-RCO` or BF16 `Q4_K_M`, do **not** set `LLAMA_Q4U=force`; leaving `LLAMA_Q4U` unset auto-enables `Q4_U` on the DFlash-2 draft while running the main model on its native path.)*
 
-Once installed:
+### Option 2: Build from Source (CUDA 13.x, `sm_89`)
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+git clone --depth 1 https://github.com/shan-mx/llama.cpp-4090.git
+cd llama.cpp-4090
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DGGML_CUDA_FA_QUANTS="f16-f16;bf16-bf16;q8_0-q8_0;q4_1-q4_1;q4_0-q4_0" \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+cmake --build build -j --target llama-server llama-bench
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Credits
 
-## Documentation
-
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+- Upstream engine: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
+- DFlash-2 tree speculation, `Q4_U`, `smallops` & long-context architecture: [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo)
+- Non-uniform mixed-precision GGUFs: [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
