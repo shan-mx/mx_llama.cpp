@@ -114,6 +114,23 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
     return ring + mmq_few_lut_bytes(type);
 }
 
+// Target blocks/SM for __launch_bounds__: on sm_89 (100 KB SMEM, 65536 regs/SM), capping ncg<=2 kernels at
+// <=128 regs/thread unlocks 4 blocks/SM (16 warps/SM) where register pressure fits without spilling.
+// Q2_K, Q3_K and IQ4_XS have higher register/SMEM pressure at ncg=2 and run with zero spills at 3 blocks/SM.
+static constexpr __host__ __device__ int mmq_few_min_blocks(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
+    if (fp4 || type == GGML_TYPE_F8_E4M3 || nmt != 1) {
+        return 1;
+    }
+    const int smem = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+    if (ncg <= 2 && smem <= 24576 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q3_K && type != GGML_TYPE_IQ4_XS) {
+        return 4;
+    }
+    if (ncg <= 3 && smem <= 32768) {
+        return 3;
+    }
+    return 1;
+}
+
 // With streaming y + SMEM LUTs, nmt=1 keeps SMEM small (~12-22 KB) for 4-5 blocks/SM on sm_89.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
     GGML_UNUSED_VARS(type);
@@ -260,6 +277,64 @@ static __device__ __forceinline__ void mmq_few_mma_k16_add(
     const int sc_lo[2] = {(int8_t) sc[0], (int8_t) sc[1]};
     const int sc_hi[2] = {(int8_t) (sc[0] >> 8), (int8_t) (sc[1] >> 8)};
     mmq_few_mma_k16_add<type>(lo, hi, sc_lo, sc_hi, yv, s, sum_d);
+}
+
+// Paired sub-blocks (s0 = 2*j, s1 = 2*j + 1): loads ONE 16-byte int4 for b and ONE 16-byte int4 for d per column group,
+// halving LDG instruction count compared to per-sub-block 8-byte loads.
+template <ggml_type type, int ncg, typename scale_t>
+static __device__ __forceinline__ void mmq_few_mma_add_pair(
+        const int (&lo0)[2], const int (&hi0)[2], const scale_t (&ls0)[2],
+        const int (&lo1)[2], const int (&hi1)[2], const scale_t (&ls1)[2],
+        const mmq_few_y_view & yv, const int j, float (&sum_d)[ncg][4]) {
+    const int t4 = threadIdx.x % 4;
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+        const int4 * yc = yv.ptr + c*MMQ_FEW_Q8_1_INT4;
+        const int4 b2   = __ldg(yc + j*WARP_SIZE + threadIdx.x);
+        const int4 d2   = __ldg(yc + 4*WARP_SIZE + 4*t4 + j);
+        const tile<16, 8, int> C0 = mmq_few_mma(lo0, hi0, make_int2(b2.x, b2.y));
+        const tile<16, 8, int> C1 = mmq_few_mma(lo1, hi1, make_int2(b2.z, b2.w));
+        float2 d0, d1;
+        if constexpr (mmq_few_ds_layout(type) == MMQ_Q8_1_DS_LAYOUT_D4) {
+            d0 = make_float2(__int_as_float(d2.x), __int_as_float(d2.y));
+            d1 = make_float2(__int_as_float(d2.z), __int_as_float(d2.w));
+        } else {
+            d0 = make_float2(__low2float(*(const half2 *) &d2.x), __low2float(*(const half2 *) &d2.y));
+            d1 = make_float2(__low2float(*(const half2 *) &d2.z), __low2float(*(const half2 *) &d2.w));
+        }
+        sum_d[c][0] += d0.x * float(C0.x[0]*ls0[0]) + d1.x * float(C1.x[0]*ls1[0]);
+        sum_d[c][1] += d0.y * float(C0.x[1]*ls0[0]) + d1.y * float(C1.x[1]*ls1[0]);
+        sum_d[c][2] += d0.x * float(C0.x[2]*ls0[1]) + d1.x * float(C1.x[2]*ls1[1]);
+        sum_d[c][3] += d0.y * float(C0.x[3]*ls0[1]) + d1.y * float(C1.x[3]*ls1[1]);
+    }
+}
+
+template <ggml_type type, int ncg>
+static __device__ __forceinline__ void mmq_few_mma_k16_add_pair(
+        const int (&lo0)[2], const int (&hi0)[2], const int (&sc0)[2],
+        const int (&lo1)[2], const int (&hi1)[2], const int (&sc1)[2],
+        const mmq_few_y_view & yv, const int j, float (&sum_d)[ncg][4]) {
+    const int sc0_lo[2] = {(int8_t) sc0[0], (int8_t) sc0[1]};
+    const int sc0_hi[2] = {(int8_t) (sc0[0] >> 8), (int8_t) (sc0[1] >> 8)};
+    const int sc1_lo[2] = {(int8_t) sc1[0], (int8_t) sc1[1]};
+    const int sc1_hi[2] = {(int8_t) (sc1[0] >> 8), (int8_t) (sc1[1] >> 8)};
+    const int t4 = threadIdx.x % 4;
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+        const int4 * yc = yv.ptr + c*MMQ_FEW_Q8_1_INT4;
+        const int4 b2   = __ldg(yc + j*WARP_SIZE + threadIdx.x);
+        const int4 d2   = __ldg(yc + 4*WARP_SIZE + 4*t4 + j);
+        const tile<16, 8, int> C0_lo = mmq_few_mma_k16(lo0, b2.x);
+        const tile<16, 8, int> C0_hi = mmq_few_mma_k16(hi0, b2.y);
+        const tile<16, 8, int> C1_lo = mmq_few_mma_k16(lo1, b2.z);
+        const tile<16, 8, int> C1_hi = mmq_few_mma_k16(hi1, b2.w);
+        const float2 d0 = make_float2(__int_as_float(d2.x), __int_as_float(d2.y));
+        const float2 d1 = make_float2(__int_as_float(d2.z), __int_as_float(d2.w));
+        sum_d[c][0] += d0.x * float(C0_lo.x[0]*sc0_lo[0] + C0_hi.x[0]*sc0_hi[0]) + d1.x * float(C1_lo.x[0]*sc1_lo[0] + C1_hi.x[0]*sc1_hi[0]);
+        sum_d[c][1] += d0.y * float(C0_lo.x[1]*sc0_lo[0] + C0_hi.x[1]*sc0_hi[0]) + d1.y * float(C1_lo.x[1]*sc1_lo[0] + C1_hi.x[1]*sc1_hi[0]);
+        sum_d[c][2] += d0.x * float(C0_lo.x[2]*sc0_lo[1] + C0_hi.x[2]*sc0_hi[1]) + d1.x * float(C1_lo.x[2]*sc1_lo[1] + C1_hi.x[2]*sc1_hi[1]);
+        sum_d[c][3] += d0.y * float(C0_lo.x[3]*sc0_lo[1] + C0_hi.x[3]*sc0_hi[1]) + d1.y * float(C1_lo.x[3]*sc1_lo[1] + C1_hi.x[3]*sc1_hi[1]);
+    }
 }
 
 template <int ncg>
@@ -431,17 +506,22 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
             qs[r][1] = get_int_b2(bx->qs + 32*n + 16, t);
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int s = 4*n + j;
-            int lo[2];
-            int hi[2];
+        for (int p = 0; p < 2; ++p) {
+            const int j0 = 2*p;
+            const int j1 = 2*p + 1;
+            const int s0 = 4*n + j0;
+            const int s1 = 4*n + j1;
+            int lo0[2], hi0[2], lo1[2], hi1[2];
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                lo[r] = __vsub4((qs[r][0] >> (2*j)) & 0x03030303, ((hm[r][0] >> s) & 0x01010101) << 2);
-                hi[r] = __vsub4((qs[r][1] >> (2*j)) & 0x03030303, ((hm[r][1] >> s) & 0x01010101) << 2);
+                lo0[r] = __vsub4((qs[r][0] >> (2*j0)) & 0x03030303, ((hm[r][0] >> s0) & 0x01010101) << 2);
+                hi0[r] = __vsub4((qs[r][1] >> (2*j0)) & 0x03030303, ((hm[r][1] >> s0) & 0x01010101) << 2);
+                lo1[r] = __vsub4((qs[r][0] >> (2*j1)) & 0x03030303, ((hm[r][0] >> s1) & 0x01010101) << 2);
+                hi1[r] = __vsub4((qs[r][1] >> (2*j1)) & 0x03030303, ((hm[r][1] >> s1) & 0x01010101) << 2);
             }
-            const int sc_s[2] = {sc[0][s/2] >> (16*(s % 2)), sc[1][s/2] >> (16*(s % 2))}; // scales 2s and 2s+1
-            mmq_few_mma_k16_add<GGML_TYPE_Q3_K>(lo, hi, sc_s, yv, s, sum_d);
+            const int sc0[2] = {sc[0][2*n + p], sc[1][2*n + p]};
+            const int sc1[2] = {sc[0][2*n + p] >> 16, sc[1][2*n + p] >> 16};
+            mmq_few_mma_k16_add_pair<GGML_TYPE_Q3_K>(lo0, hi0, sc0, lo1, hi1, sc1, yv, 2*n + p, sum_d);
         }
     }
     mmq_few_add_scaled(sum, d, sum_d);
@@ -464,19 +544,22 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
 
     float sum_d[ncg][4] = {{0.0f}};
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        int lo[2];
-        int hi[2];
-        int ls[2];
+    for (int j = 0; j < 4; ++j) {
+        const int s0 = 2*j;
+        const int s1 = 2*j + 1;
+        int lo0[2], hi0[2], ls0[2];
+        int lo1[2], hi1[2], ls1[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq4_xs * bx = (const block_iq4_xs *) x[r];
-            const int2 v = get_int_from_table_16(get_int_b4(bx->qs + 16*s, t), kvalues_iq4nl);
-            lo[r] = v.x;
-            hi[r] = v.y;
-            ls[r] = (((scales_l[r] >> (4*s)) & 0x0F) | (((scales_h[r] >> (2*s)) & 0x03) << 4)) - 32;
+            const int2 v0 = get_int_from_table_16(get_int_b4(bx->qs + 16*s0, t), kvalues_iq4nl);
+            const int2 v1 = get_int_from_table_16(get_int_b4(bx->qs + 16*s1, t), kvalues_iq4nl);
+            lo0[r] = v0.x; hi0[r] = v0.y;
+            lo1[r] = v1.x; hi1[r] = v1.y;
+            ls0[r] = (((scales_l[r] >> (4*s0)) & 0x0F) | (((scales_h[r] >> (2*s0)) & 0x03) << 4)) - 32;
+            ls1[r] = (((scales_l[r] >> (4*s1)) & 0x0F) | (((scales_h[r] >> (2*s1)) & 0x03) << 4)) - 32;
         }
-        mmq_few_mma_add<GGML_TYPE_IQ4_XS>(lo, hi, ls, yv, s, sum_d);
+        mmq_few_mma_add_pair<GGML_TYPE_IQ4_XS>(lo0, hi0, ls0, lo1, hi1, ls1, yv, j, sum_d);
     }
     mmq_few_add_scaled(sum, d, sum_d);
 }
@@ -538,27 +621,39 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const 
 
     float sum_d[ncg][4] = {{0.0f}};
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        int lo[2];
-        int hi[2];
-        int ls[2];
+    for (int j = 0; j < 4; ++j) {
+        const int s0 = 2*j;
+        const int s1 = 2*j + 1;
+        int lo0[2], hi0[2], ls0[2];
+        int lo1[2], hi1[2], ls1[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const block_iq3_s * bx = (const block_iq3_s *) x[r];
-            const int qh = (qh_all[r][s/4] >> (8*(s % 4))) & 0xFF;
             const int k_lo = t;
             const int k_hi = 4 + t;
-            const int grid_lo = (int) s_lut[bx->qs[8*s + k_lo] | (((qh >> k_lo) & 1) << 8)];
-            const int grid_hi = (int) s_lut[bx->qs[8*s + k_hi] | (((qh >> k_hi) & 1) << 8)];
-            const int sign_lo = (bx->signs[4*s + (t >> 1)] >> (4*(t & 1))) & 0x0F;
-            const int sign_hi = (bx->signs[4*s + 2 + (t >> 1)] >> (4*(t & 1))) & 0x0F;
-            const int mask_lo = __vcmpne4(((sign_lo & 0x03) << 7) | ((sign_lo & 0x0C) << 21), 0x00000000);
-            const int mask_hi = __vcmpne4(((sign_hi & 0x03) << 7) | ((sign_hi & 0x0C) << 21), 0x00000000);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
-            ls[r] = 1 + 2*((sc_all[r] >> (4*s)) & 0x0F);
+            const int qh0 = (qh_all[r][s0/4] >> (8*(s0 % 4))) & 0xFF;
+            const int grid_lo0 = (int) s_lut[bx->qs[8*s0 + k_lo] | (((qh0 >> k_lo) & 1) << 8)];
+            const int grid_hi0 = (int) s_lut[bx->qs[8*s0 + k_hi] | (((qh0 >> k_hi) & 1) << 8)];
+            const int sign_lo0 = (bx->signs[4*s0 + (t >> 1)] >> (4*(t & 1))) & 0x0F;
+            const int sign_hi0 = (bx->signs[4*s0 + 2 + (t >> 1)] >> (4*(t & 1))) & 0x0F;
+            const int mask_lo0 = __vcmpne4(((sign_lo0 & 0x03) << 7) | ((sign_lo0 & 0x0C) << 21), 0x00000000);
+            const int mask_hi0 = __vcmpne4(((sign_hi0 & 0x03) << 7) | ((sign_hi0 & 0x0C) << 21), 0x00000000);
+            lo0[r] = __vsub4(grid_lo0 ^ mask_lo0, mask_lo0);
+            hi0[r] = __vsub4(grid_hi0 ^ mask_hi0, mask_hi0);
+            ls0[r] = 1 + 2*((sc_all[r] >> (4*s0)) & 0x0F);
+
+            const int qh1 = (qh_all[r][s1/4] >> (8*(s1 % 4))) & 0xFF;
+            const int grid_lo1 = (int) s_lut[bx->qs[8*s1 + k_lo] | (((qh1 >> k_lo) & 1) << 8)];
+            const int grid_hi1 = (int) s_lut[bx->qs[8*s1 + k_hi] | (((qh1 >> k_hi) & 1) << 8)];
+            const int sign_lo1 = (bx->signs[4*s1 + (t >> 1)] >> (4*(t & 1))) & 0x0F;
+            const int sign_hi1 = (bx->signs[4*s1 + 2 + (t >> 1)] >> (4*(t & 1))) & 0x0F;
+            const int mask_lo1 = __vcmpne4(((sign_lo1 & 0x03) << 7) | ((sign_lo1 & 0x0C) << 21), 0x00000000);
+            const int mask_hi1 = __vcmpne4(((sign_hi1 & 0x03) << 7) | ((sign_hi1 & 0x0C) << 21), 0x00000000);
+            lo1[r] = __vsub4(grid_lo1 ^ mask_lo1, mask_lo1);
+            hi1[r] = __vsub4(grid_hi1 ^ mask_hi1, mask_hi1);
+            ls1[r] = 1 + 2*((sc_all[r] >> (4*s1)) & 0x0F);
         }
-        mmq_few_mma_add<GGML_TYPE_IQ3_S>(lo, hi, ls, yv, s, sum_d);
+        mmq_few_mma_add_pair<GGML_TYPE_IQ3_S>(lo0, hi0, ls0, lo1, hi1, ls1, yv, j, sum_d);
     }
     mmq_few_add_scaled(sum, d, sum_d);
 }
@@ -578,26 +673,37 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_xxs(const char * cons
 
     float sum_d[ncg][4] = {{0.0f}};
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        int lo[2];
-        int hi[2];
-        int ls[2];
+    for (int j = 0; j < 4; ++j) {
+        const int s0 = 2*j;
+        const int s1 = 2*j + 1;
+        int lo0[2], hi0[2], ls0[2];
+        int lo1[2], hi1[2], ls1[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const block_iq3_xxs * bx    = (const block_iq3_xxs *) x[r];
-            const uint32_t        aux32 = get_int_b2(bx->qs, QK_K/16 + s);
+            const block_iq3_xxs * bx = (const block_iq3_xxs *) x[r];
+            const uint32_t aux0 = get_int_b2(bx->qs, QK_K/16 + s0);
+            const int      grid_lo0  = (int) s_lut[bx->qs[8*s0 + t]];
+            const int      grid_hi0  = (int) s_lut[bx->qs[8*s0 + 4 + t]];
+            const uint32_t signs_lo0 = unpack_ksigns(aux0 >> (7*l_lo));
+            const uint32_t signs_hi0 = unpack_ksigns(aux0 >> (7*l_hi));
+            const int      mask_lo0  = __vcmpne4(signs_lo0 & smask, 0);
+            const int      mask_hi0  = __vcmpne4(signs_hi0 & smask, 0);
+            lo0[r] = __vsub4(grid_lo0 ^ mask_lo0, mask_lo0);
+            hi0[r] = __vsub4(grid_hi0 ^ mask_hi0, mask_hi0);
+            ls0[r] = 2 * int(aux0 >> 28) + 1;
 
-            const int      grid_lo  = (int) s_lut[bx->qs[8*s + t]];
-            const int      grid_hi  = (int) s_lut[bx->qs[8*s + 4 + t]];
-            const uint32_t signs_lo = unpack_ksigns(aux32 >> (7*l_lo));
-            const uint32_t signs_hi = unpack_ksigns(aux32 >> (7*l_hi));
-            const int      mask_lo  = __vcmpne4(signs_lo & smask, 0);
-            const int      mask_hi  = __vcmpne4(signs_hi & smask, 0);
-            lo[r] = __vsub4(grid_lo ^ mask_lo, mask_lo);
-            hi[r] = __vsub4(grid_hi ^ mask_hi, mask_hi);
-            ls[r] = 2 * int(aux32 >> 28) + 1;
+            const uint32_t aux1 = get_int_b2(bx->qs, QK_K/16 + s1);
+            const int      grid_lo1  = (int) s_lut[bx->qs[8*s1 + t]];
+            const int      grid_hi1  = (int) s_lut[bx->qs[8*s1 + 4 + t]];
+            const uint32_t signs_lo1 = unpack_ksigns(aux1 >> (7*l_lo));
+            const uint32_t signs_hi1 = unpack_ksigns(aux1 >> (7*l_hi));
+            const int      mask_lo1  = __vcmpne4(signs_lo1 & smask, 0);
+            const int      mask_hi1  = __vcmpne4(signs_hi1 & smask, 0);
+            lo1[r] = __vsub4(grid_lo1 ^ mask_lo1, mask_lo1);
+            hi1[r] = __vsub4(grid_hi1 ^ mask_hi1, mask_hi1);
+            ls1[r] = 2 * int(aux1 >> 28) + 1;
         }
-        mmq_few_mma_add<GGML_TYPE_IQ3_XXS>(lo, hi, ls, yv, s, sum_d);
+        mmq_few_mma_add_pair<GGML_TYPE_IQ3_XXS>(lo0, hi0, ls0, lo1, hi1, ls1, yv, j, sum_d);
     }
     mmq_few_add_scaled(sum, d, sum_d);
 }
@@ -1141,7 +1247,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
-__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), mmq_few_min_blocks(type, ncg, nmt, fp4))
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
@@ -1784,6 +1890,13 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+    if constexpr (mmq_few_min_blocks(type, ncg, nmt, fp4) >= 3 && mmq_few_nbytes_shared(type, ncg, nmt, fp4)*mmq_few_min_blocks(type, ncg, nmt, fp4) > 49152) {
+        static const cudaError_t carveout_rc = cudaFuncSetAttribute(
+            mul_mat_q_few<type, ncg, nmt, has_ids, fp4>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        GGML_UNUSED(carveout_rc);
+    }
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
