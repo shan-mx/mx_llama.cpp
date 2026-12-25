@@ -479,6 +479,10 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (src0->type == GGML_TYPE_IQ4_XS && ggml_get_op_params_i32(dst, 2) != 0) {
+        return false; // partial LM-head handled by GGML_OP_DFLASH2_LATTICE
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }

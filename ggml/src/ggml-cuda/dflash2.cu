@@ -1,5 +1,6 @@
 #include "common-launch.cuh"
 #include "dflash2.cuh"
+#include "mmq-few.cuh"
 #include "u4-kernels.cuh"
 #include "u4.cuh"
 
@@ -259,6 +260,51 @@ struct dflash2_shortlist {
     }
 };
 
+// One-time startup mat-vec for IQ4_XS shortlist projection (1 warp per row).
+static __global__ void dflash2_iq4_xs_mul_vec_kernel(
+        const block_iq4_xs * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        const int64_t nu, const int64_t n_rows) {
+    const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_rows) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int il   = lane / 8; // 0..3
+    const int ib   = lane % 8; // 0..7
+    const block_iq4_xs * row_w = w + row * nu;
+
+    float sum = 0.0f;
+    for (int64_t u = 0; u < nu; ++u) {
+        const block_iq4_xs * bx = row_w + u;
+        const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
+        const float d = __half2float(bx->d) * float(ls);
+        const uint8_t * q4 = bx->qs + 16*ib + 4*il;
+        const float4 x0 = *(const float4 *) (x + u*256 + 32*ib + 4*il);
+        const float4 x1 = *(const float4 *) (x + u*256 + 32*ib + 4*il + 16);
+        float s =
+            float(kvalues_iq4nl[q4[0] & 0x0F]) * x0.x + float(kvalues_iq4nl[q4[1] & 0x0F]) * x0.y +
+            float(kvalues_iq4nl[q4[2] & 0x0F]) * x0.z + float(kvalues_iq4nl[q4[3] & 0x0F]) * x0.w +
+            float(kvalues_iq4nl[q4[0] >>   4]) * x1.x + float(kvalues_iq4nl[q4[1] >>   4]) * x1.y +
+            float(kvalues_iq4nl[q4[2] >>   4]) * x1.z + float(kvalues_iq4nl[q4[3] >>   4]) * x1.w;
+        sum += d * s;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        sum += __shfl_xor_sync(0xffffffff, sum, o);
+    }
+    if (lane == 0) {
+        y[row] = sum;
+    }
+}
+
+static void dflash2_iq4_xs_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y) {
+    const int64_t nu     = w->ne[0] / 256;
+    const int64_t n_rows = w->ne[1];
+    constexpr int warps  = 8;
+    dflash2_iq4_xs_mul_vec_kernel<<<(n_rows + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
+        (const block_iq4_xs *) w->data, x, y, nu, n_rows);
+}
+
 // product of w with the mean and the directions. This can run while a graph is captured, so it has a stream and memory of its own.
 static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tensor * w, const std::vector<int> & rest, const ggml_dflash2_column * columns) {
     const int64_t n = w->ne[0], n_rows = w->ne[1];
@@ -281,7 +327,11 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
             norm += v*v;
         }
         CUDA_CHECK(cudaMemcpyAsync(x_dev, x.data(), n*sizeof(float), cudaMemcpyHostToDevice, stream));
-        ggml_cuda_u4_mul_vec(stream, w, x_dev, y_dev);
+        if (w->type == GGML_TYPE_IQ4_XS) {
+            dflash2_iq4_xs_mul_vec(stream, w, x_dev, y_dev);
+        } else {
+            ggml_cuda_u4_mul_vec(stream, w, x_dev, y_dev);
+        }
         CUDA_CHECK(cudaMemcpyAsync(y.data(), y_dev, n_rows*sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -316,7 +366,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
 }
 
 struct dflash2_rest_args {
-    const char  * w; // Q4_U
+    const char  * w; // Q4_U or IQ4_XS
     const float * h;
     const u4_row              * rows;
     const ggml_dflash2_column * columns;
@@ -325,6 +375,7 @@ struct dflash2_rest_args {
     int     nu;      // units per row
     int     units[DFLASH2_REST];
     int64_t n_rows;
+    bool    is_iq4_xs;
 };
 
 // the part of h in each direction, one block per position
@@ -364,7 +415,35 @@ static __global__ void dflash2_project(const __grid_constant__ dflash2_rest_args
 
 // one warp per row: the product of the units that the partial logits left out, x: h in these units
 static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a, const int row, const float4 * x) {
-    const int lane = threadIdx.x%32, r = row%16;
+    const int lane = threadIdx.x%32;
+    if (a.is_iq4_xs) {
+        const int il = lane / 8; // 0..3
+        const int ib = lane % 8; // 0..7
+        const block_iq4_xs * row_w = (const block_iq4_xs *) a.w + (int64_t) row * a.nu;
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DFLASH2_REST; ++i) {
+            const block_iq4_xs * bx = row_w + a.units[i];
+            const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
+            const float d = __half2float(bx->d) * float(ls);
+            const uint8_t * q4 = bx->qs + 16*ib + 4*il;
+            const float4 x0 = x[i*64 + 8*ib + il];
+            const float4 x1 = x[i*64 + 8*ib + il + 4];
+            float s =
+                float(kvalues_iq4nl[q4[0] & 0x0F]) * x0.x + float(kvalues_iq4nl[q4[1] & 0x0F]) * x0.y +
+                float(kvalues_iq4nl[q4[2] & 0x0F]) * x0.z + float(kvalues_iq4nl[q4[3] & 0x0F]) * x0.w +
+                float(kvalues_iq4nl[q4[0] >>   4]) * x1.x + float(kvalues_iq4nl[q4[1] >>   4]) * x1.y +
+                float(kvalues_iq4nl[q4[2] >>   4]) * x1.z + float(kvalues_iq4nl[q4[3] >>   4]) * x1.w;
+            sum += d * s;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum += __shfl_xor_sync(0xffffffff, sum, o);
+        }
+        return sum;
+    }
+
+    const int r = row%16;
     const int64_t size = a.n_rows*a.nu, i0 = (int64_t) (row/16)*a.nu;
     const uint32_t * xq = (const uint32_t *) a.w + (i0*128 + lane/8*32 + r%8*4 + lane%4)*4 + lane/4%2*2 + r/8;
     const half2    * xd = (const half2    *) (a.w + size*128) + i0*16 + r;
@@ -567,12 +646,16 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
         ggml_cuda_pool_alloc<float> coef(ctx.pool(), n_tokens*8);
 
         const dflash2_shortlist & sl = *ctx.dflash2_rows;
-        dflash2_rest_args args = { (const char *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1] };
+        dflash2_rest_args args = { (const char *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1], w->type == GGML_TYPE_IQ4_XS };
         std::copy(sl.scale, sl.scale + 6, args.scale);
         std::copy(rest.begin(), rest.end(), args.units);
 
         dflash2_project<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(args, coef.get());
-        ggml_cuda_u4_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        if (w->type == GGML_TYPE_IQ4_XS) {
+            ggml_cuda_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        } else {
+            ggml_cuda_u4_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        }
         dflash2_threshold<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(maxima.get(), threshold.get(), n_groups, block);
         dflash2_complete<<<dim3(DFLASH2_SPREAD, n_tokens), DFLASH2_THREADS, 0, ctx.stream()>>>(
                 (const float *) logits->data, maxima.get(), threshold.get(), args, best.get(), n_vocab, n_groups);
