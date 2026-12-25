@@ -38,6 +38,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/u4.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -1197,6 +1198,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_gsq_repack_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3069,6 +3071,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    // Repack any newly-seen GSQ-RCO weights BEFORE CUDA graph capture starts so repack never gets captured into a graph.
+    ggml_cuda_gsq_repack_prepare_graph(*cuda_ctx, cgraph);
 
     if (ggml_lprof_mode() == 3) { use_cuda_graph = false; cuda_graph_update_required = false; }
     ggml_lprof_scope lp_cg(ggml_lprof_get_phase(), !use_cuda_graph ? "5c_cuda_direct" : cuda_graph_update_required ? "5b_cuda_capture" : "5a_cuda_launch");

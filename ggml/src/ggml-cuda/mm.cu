@@ -516,6 +516,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // Zero-VRAM in-place Lane-SOA repacked path for GSQ-RCO weights (handles all N >= 1 so repacked weights never fall back).
+    if (!scale_fold && ggml_cuda_should_use_gsq_repack(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_gsq_repack(ctx, src0, src1, dst);
+        return false;
+    }
+
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
