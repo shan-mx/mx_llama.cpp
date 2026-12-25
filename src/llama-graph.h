@@ -147,7 +147,11 @@ public:
     ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], mixed path: batch index of the token rows
     ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
+    ggml_tensor * tok_rows     = nullptr; // [n_embd, n_batch], draft trees: the stored rows of the token embeddings, expanded on the device
+    ggml_tensor * tok_idxs     = nullptr; // I32 [n_batch], 0, 1, ..
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
+
+    const ggml_tensor * tok_embd = nullptr; // source of tok_rows
 
     float scale_tok = 1.0f;
 
@@ -394,10 +398,16 @@ public:
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
+    ggml_tensor * tree = nullptr; // I32, input of ggml_tree_mask if raw is expanded on the device
+    ggml_tensor * kv_pos = nullptr; // I32 [n_kv], cell position or -1: compact mask
+    ggml_tensor * q_pos  = nullptr; // I32 [n_tokens], query position
     uint32_t      n_kv = 0;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // this input was built by a graph that allows the compact mask
+    bool compact_allowed = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1390,7 +1400,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * kv_pos = nullptr,
+            ggml_tensor * q_pos = nullptr,
+                int32_t n_swa = 0) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

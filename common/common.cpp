@@ -2114,29 +2114,44 @@ static void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, lla
     llama_memory_seq_add(mem, seq_id, p0, p1, delta);
 }
 
-void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
-    this->ctx_tgt = ctx_tgt;
-    this->ctx_dft = ctx_dft;
+void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft, int32_t n_seq_dft_max) {
+    this->ctx_tgt       = ctx_tgt;
+    this->ctx_dft       = ctx_dft;
+    this->n_seq_dft_max = n_seq_dft_max;
+}
+
+bool common_memory::draft_seq_valid(llama_seq_id seq_id) const {
+    return n_seq_dft_max < 0 || seq_id < n_seq_dft_max;
 }
 
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id)) {
         common_context_seq_rm(ctx_dft, seq_id, p0, p1);
     }
 }
 
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id_src) && draft_seq_valid(seq_id_dst)) {
         common_context_seq_cp(ctx_dft, seq_id_src, seq_id_dst, p0, p1);
     }
 }
 
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
-    if (ctx_dft) {
+    if (ctx_dft && draft_seq_valid(seq_id)) {
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+    }
+}
+
+void common_memory::seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const {
+    if (!llama_memory_seq_keep_batch(llama_get_memory(ctx_tgt), seq_id, idxs.data(), (int32_t) idxs.size())) {
+        GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
+    }
+    if (ctx_dft && draft_seq_valid(seq_id) &&
+            !llama_memory_seq_keep_batch(llama_get_memory(ctx_dft), seq_id, idxs.data(), (int32_t) idxs.size())) {
+        GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
     }
 }
 
@@ -2239,6 +2254,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
+    cparams.type_k_swa = params.cache_type_k_swa;
+    cparams.type_v_swa = params.cache_type_v_swa;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -2808,6 +2825,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+        }
+        if (t.tree_parent >= 0 && !(t.tree_parent >= off && llama_batch_ext_set_tree_parent(res, idx, t.tree_parent - off))) {
+            GGML_ABORT("%s: failed to set the tree parent of the entry at index %d\n", __func__, i);
         }
     }
 

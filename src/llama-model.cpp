@@ -2057,6 +2057,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
     std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> ctx_bufs;
+    // set when any tensor lives directly in an mmap region (CPU-offloaded or lazy tensors)
+    bool has_mapped_host_tensor = false;
     ctx_bufs.reserve(ml.ctx_map.size());
 
     // reserve hint: each context creates one buffer per file, or more when its tensors are spread
@@ -2095,8 +2097,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        // When every repeating layer and the output layer are on GPU, only the small input-layer
+        // tensors remain on CPU. Allocate them normally so all mmap views can be released after load.
+        size_t ctx_bytes = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            ctx_bytes += ggml_nbytes(t);
+        }
+        const bool prefer_no_host_mapping = act_gpu_layers >= n_layer_all + 1 && !is_lazy_mapped && ctx_bytes <= 4ull*1024*1024*1024;
+
+        if (!prefer_no_host_mapping && (ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
+            has_mapped_host_tensor = true;
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
@@ -2207,9 +2218,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
-        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
-            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
-            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+        if (has_mapped_host_tensor) {
+            for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+                pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+                pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
+            }
+        } else {
+            // every tensor was copied into a device buffer: the host mappings are no longer referenced
+            LLAMA_LOG_INFO("%s: releasing %zu mmap mappings, all tensors are in device buffers\n", __func__, ml.mappings.size());
+            ml.mappings.clear();
         }
     }
 
@@ -3132,7 +3149,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* offload           */ cparams.offload_kqv,
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
-            /* filter_recr       */ std::move(layers.recr));
+            /* filter_recr       */ std::move(layers.recr),
+            /* attn_type_k_swa   */ params.type_k_swa,
+            /* attn_type_v_swa   */ params.type_v_swa);
     }
 
     if (layers.use_idx) {
@@ -3215,7 +3234,9 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                params.type_k_swa,
+                params.type_v_swa);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());

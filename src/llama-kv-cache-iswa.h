@@ -28,7 +28,9 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                    ggml_type   type_k_swa = GGML_TYPE_COUNT,
+                    ggml_type   type_v_swa = GGML_TYPE_COUNT);
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -46,7 +48,9 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                    ggml_type   type_k_swa = GGML_TYPE_COUNT,
+                    ggml_type   type_v_swa = GGML_TYPE_COUNT);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -70,6 +74,7 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    bool seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 

@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -16,6 +17,29 @@
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
+}
+
+// Mask-free compact mask packing (see smallops-fattn.cuh, MASKFREE branches):
+// one int32_t holds (seq_id << 23) | pos, with -1 as the empty / unpackable sentinel.
+// Valid for 0 <= seq_id < 256 and 0 <= pos < (1 << 23) = 8,388,608; the largest
+// packable value is (255 << 23) | 0x7FFFFF == INT32_MAX, so no valid entry can
+// collide with the -1 sentinel. seq_id == 0 packs to exactly pos, so the single-
+// sequence case is identical to the unpacked form. The CUDA side unpacks with
+// (kp >> 23), (kp & 0x7FFFFF) and keeps a cell iff the seq matches, kv_p <= q_p
+// and (n_swa <= 0 || q_p - kv_p < n_swa), matching the dense mask for causal
+// attention with STANDARD (or no) SWA: see set_input_attn_mask_impl().
+static constexpr int32_t GLIMMER_MASK_FREE_POS_SHIFT = 23;
+static constexpr int32_t GLIMMER_MASK_FREE_POS_MASK  = (1 << GLIMMER_MASK_FREE_POS_SHIFT) - 1; // 0x7FFFFF
+static constexpr int32_t GLIMMER_MASK_FREE_POS_LIMIT = 1 << GLIMMER_MASK_FREE_POS_SHIFT;      // 8,388,608
+static constexpr int32_t GLIMMER_MASK_FREE_SEQ_LIMIT = 256;
+
+static int32_t glimmer_mask_free_pack(llama_seq_id seq_id, llama_pos pos) {
+    return ((int32_t) seq_id << GLIMMER_MASK_FREE_POS_SHIFT) | (int32_t) pos;
+}
+
+static bool glimmer_mask_free_packable(llama_seq_id seq_id, llama_pos pos) {
+    return seq_id >= 0 && seq_id < GLIMMER_MASK_FREE_SEQ_LIMIT &&
+           pos >= 0 && pos < GLIMMER_MASK_FREE_POS_LIMIT;
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
@@ -610,6 +634,54 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 }
 
+bool llama_kv_cache::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    if (other) {
+        return true;
+    }
+
+    if (n_stream != 1 || last_cells.empty()) {
+        return false;
+    }
+
+    auto & cells = v_cells[0];
+    auto & head  = v_heads[0];
+
+    for (const auto & [idx, cell] : last_cells) {
+        if (std::find(idxs, idxs + n_idxs, idx) != idxs + n_idxs) {
+            continue;
+        }
+
+        if (!cells.is_empty(cell) && cells.seq_has(cell, seq_id) && cells.seq_rm(cell, seq_id)) {
+            // the next ubatch fills the holes first
+            head = std::min(head, cell);
+        }
+    }
+
+    last_cells.clear();
+
+    // env LLAMA_TREE_CHECK=1: one cell per position is left, without gaps
+    static const bool check = getenv("LLAMA_TREE_CHECK") && atoi(getenv("LLAMA_TREE_CHECK")) != 0;
+    if (check) {
+        std::vector<llama_pos> pos;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+                pos.push_back(cells.pos_get(i));
+            }
+        }
+        std::sort(pos.begin(), pos.end());
+        GGML_ASSERT(std::adjacent_find(pos.begin(), pos.end()) == pos.end() && "a rejected tree node is still visible");
+        // a sliding window cache may reuse old cells in any order
+        const llama_pos p_min = n_swa == 0 ? pos.front() : std::max(pos.front(), pos.back() + 2 - (llama_pos) n_swa);
+        GGML_ASSERT(pos.end() - std::lower_bound(pos.begin(), pos.end(), p_min) == pos.back() - p_min + 1 && "an accepted tree node is missing");
+        static int n_ok = 0;
+        if (++n_ok % 500 == 0) {
+            LLAMA_LOG_WARN("%s: %d tree commits checked, %zu cells in positions [%d, %d]\n", __func__, n_ok, pos.size(), pos.front(), pos.back());
+        }
+    }
+
+    return true;
+}
+
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -784,6 +856,15 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
+
+    // a single ubatch needs no look-ahead: there is no later one that has to see its cells
+    if (ubatches.size() == 1 && (ggml_loopopt() & 256)) {
+        auto sinfo = find_slot(ubatches[0], false);
+        if (!sinfo.empty()) {
+            res.push_back(std::move(sinfo));
+        }
+        return res;
+    }
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
@@ -1233,6 +1314,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         }
     }
 
+    last_cells.clear();
+    if (n_stream == 1 && ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            last_cells.emplace_back(ubatch.data->batch_idxs[i], sinfo.idxs[0][i]);
+        }
+    }
+
     // move the head at the end of the slot
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         auto & head = v_heads[sinfo.strm[s]];
@@ -1318,15 +1406,83 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    // a long context grows in larger steps: each one costs a new graph for every batch shape
+    const uint32_t n_pad_min = 256;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
+
+        const uint32_t n_pad = (ggml_loopopt() & 16) && cells.used_max_p1() > 4096 ? 512 : n_pad_min;
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
 
     return result;
+}
+
+bool llama_kv_cache::use_tree_mask(const llama_ubatch & ubatch) const {
+    return (ggml_loopopt() & 128) && ubatch.tree_parent && ubatch.n_tokens > 0 && ubatch.n_tokens <= 64 && !ubatch.is_pos_2d() && n_stream == 1 &&
+        ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq && ubatch.seq_id && ubatch.n_seq_id &&
+        ubatch.seq_id[0] && ubatch.n_seq_id[0] == 1 && ubatch.seq_id[0][0] == ubatch.seq_id_unq[0] &&
+        !hparams.use_alibi && (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD);
+}
+
+bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
+    if (!flash_attn || !causal_attn || hparams.use_alibi || ubatch.is_pos_2d() || ubatch.tree_parent != nullptr) {
+        return false;
+    }
+    if (layers.empty()) {
+        return false;
+    }
+    // Only the fused CUDA smallops attention kernel reads packed compact masks,
+    // and it only supports device-resident Q8_0/Q4_1 KV caches. Any host-memory
+    // KV layer (e.g. partial -ngl or -nkvo) or unsupported KV type (e.g. -ctk f16)
+    // must keep the dense F16 mask.
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v || !layer.k->buffer || !layer.v->buffer ||
+                ggml_backend_buffer_is_host(layer.k->buffer) || ggml_backend_buffer_is_host(layer.v->buffer)) {
+            return false;
+        }
+        if ((layer.k->type != GGML_TYPE_Q8_0 && layer.k->type != GGML_TYPE_Q4_1) ||
+            (layer.v->type != GGML_TYPE_Q8_0 && layer.v->type != GGML_TYPE_Q4_1)) {
+            return false;
+        }
+    }
+    if (n_stream != 1 || n_rot_k <= 0 || n_rot_v <= 0 ||
+        (swa_type != LLAMA_SWA_TYPE_NONE && swa_type != LLAMA_SWA_TYPE_STANDARD)) {
+        return false;
+    }
+    // The packing has 8 bits for seq_id; n_seq_max >= 256 (== LLAMA_MAX_SEQ) is
+    // rejected conservatively, and the per-token checks below reject any id or
+    // position that would not pack even when n_seq_max is smaller.
+    if (n_seq_max >= (uint32_t) GLIMMER_MASK_FREE_SEQ_LIMIT) {
+        return false;
+    }
+    // Multi-sequence unified caches are allowed (n_seqs_unq >= 1): each query and
+    // each cell carries its own seq_id in the packed entry. A cell or query token
+    // belonging to more than one sequence cannot be represented by one entry, so
+    // any such token, and any used cell shared by several sequences, falls back
+    // to the dense mask. A non-causal SWA (e.g. --swa-full) is already excluded
+    // by the causal_attn check above.
+    if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq == 0 || ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr ||
+        ubatch.pos == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr ||
+            !glimmer_mask_free_packable(ubatch.seq_id[i][0], ubatch.pos[i])) {
+            return false;
+        }
+    }
+    // Scanned at graph-build time, on the cache state the graph will attend to.
+    // There is no cached shared-cell flag to go stale (see
+    // llama_kv_cells::has_unpackable_cell); set_input_attn_mask() additionally
+    // packs any cell/query that became unpackable as -1 rather than mis-attending.
+    return !v_cells[0].has_unpackable_cell((uint32_t) GLIMMER_MASK_FREE_POS_LIMIT);
+}
+
+int32_t llama_kv_cache::get_n_swa() const {
+    return swa_type == LLAMA_SWA_TYPE_NONE ? 0 : n_swa;
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
@@ -1752,6 +1908,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        std::unordered_map<llama_seq_id, std::vector<llama_pos>> seq_cols;
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -1773,6 +1930,27 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             const llama_pos p1_y = is_2d ? ubatch->pos[iq + ubatch->n_tokens]   : 0;
 
             const uint64_t idst = n_kv*i;
+
+            // a sliding window leaves nearly all cells to the per-token loop below: compare plain position arrays instead
+            if (swa && !is_2d && !alibi && swa_type == LLAMA_SWA_TYPE_STANDARD && (ggml_draftopt() & 4)) {
+                auto & cols = seq_cols[seq_id];
+                if (cols.empty()) {
+                    cols.resize(n_kv);
+                    for (int64_t c = 0; c < n_kv; ++c) {
+                        const int32_t j = rows ? rows[c] : (int32_t) c;
+                        cols[c] = j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id) ? INT32_MIN/2 : cells.pos_get(j);
+                    }
+                }
+                const llama_pos   p_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL ? seq_pos_min[seq_id] : INT32_MAX;
+                const llama_pos   p_min  = std::min<llama_pos>(p1 - (int32_t) n_swa + 1, p_span);
+                const llama_pos   p_max  = causal ? p1 : INT32_MAX;
+                const llama_pos * p      = cols.data();
+                T               * dst    = data + idst;
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    dst[c] = (p[c] >= p_min) & (p[c] <= p_max) ? mask_keep : mask_drop;
+                }
+                continue;
+            }
 
             // for tokens of the same sequence, the mask is mostly the same, so we can reuse it
             // the only cells that could change are the ones that are with similar positions as the
@@ -1910,6 +2088,70 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// a tree mask needs a single-sequence ubatch, root at token 0, parent[i] in [0, i) and pos[0] minimal
+static bool tree_mask_layout_valid(const llama_ubatch * ubatch) {
+    if (!ubatch || !ubatch->tree_parent || !ubatch->pos || ubatch->n_tokens == 0 || ubatch->n_tokens > 64 ||
+        ubatch->n_seqs_unq != 1 || !ubatch->seq_id_unq || !ubatch->n_seq_id || !ubatch->seq_id ||
+        !ubatch->seq_id[0] || ubatch->n_seq_id[0] != 1 || ubatch->seq_id[0][0] != ubatch->seq_id_unq[0]) {
+        return false;
+    }
+    const int32_t * parent = ubatch->tree_parent;
+    if (parent[0] != -1) {
+        return false;
+    }
+    for (uint32_t i = 1; i < ubatch->n_tokens; ++i) {
+        if (parent[i] < 0 || parent[i] >= (int32_t) i) {
+            return false;
+        }
+        if (ubatch->pos[i] < ubatch->pos[0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// hide the entries of other branches: the positions alone let an entry see the siblings of its ancestors and its own siblings
+template<typename T>
+static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, const std::vector<std::pair<int32_t, uint32_t>> & last_cells, T * data) {
+    const int32_t * parent   = args.ubatch->tree_parent;
+    const int64_t   n_tokens = args.ubatch->n_tokens;
+    const int64_t   n_kv     = args.n_kv;
+
+    GGML_ASSERT(args.n_stream == 1 && (int64_t) last_cells.size() == n_tokens);
+
+    const bool layout_ok = tree_mask_layout_valid(args.ubatch);
+
+    std::vector<int64_t> cols(n_tokens, -1);
+    for (int64_t k = 0; k < n_tokens; ++k) {
+        if (args.rows) {
+            const int32_t * it = std::find(args.rows, args.rows + n_kv, (int32_t) last_cells[k].second);
+            GGML_ASSERT(it != args.rows + n_kv);
+            cols[k] = it - args.rows;
+        } else {
+            cols[k] = last_cells[k].second;
+        }
+        GGML_ASSERT(cols[k] < n_kv);
+    }
+
+    const T mask_drop = llama_cast<T>(-INFINITY);
+
+    std::vector<uint8_t> anc(n_tokens*n_tokens, 0);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const int32_t p = layout_ok ? parent[i] : -1;
+        if (p >= 0) {
+            GGML_ASSERT(p < i);
+            std::copy_n(anc.begin() + p*n_tokens, n_tokens, anc.begin() + i*n_tokens);
+        }
+        anc[i*n_tokens + i] = 1;
+
+        for (int64_t k = 0; k < n_tokens; ++k) {
+            if (!anc[i*n_tokens + k]) {
+                data[i*n_kv + cols[k]] = mask_drop;
+            }
+        }
+    }
+}
+
 template<typename T>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
     if (causal_attn) {
@@ -1920,6 +2162,45 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    // Compact position mask: packed (seq_id, pos) entries are compared in the
+    // attention kernel. can_use_compact_mask() has already verified that the
+    // ubatch and the cache are packable; the checks below are defence in depth
+    // for a cache state that changed after the graph was built: an unpackable
+    // cell or query is packed as the -1 sentinel, which the kernel never keeps,
+    // instead of attributing it to the wrong sequence or position.
+    if (attn_mask.kv_pos && attn_mask.kv_pos->buffer) {
+        GGML_ASSERT(attn_mask.kv_pos->type == GGML_TYPE_I32);
+        GGML_ASSERT(attn_mask.q_pos && attn_mask.q_pos->type == GGML_TYPE_I32);
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.kv_pos->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.q_pos->buffer));
+        GGML_ASSERT(causal_attn && n_stream == 1);
+        GGML_ASSERT(ubatch->n_tokens == (uint32_t) attn_mask.q_pos->ne[0]);
+
+        const auto & cells = v_cells[0];
+        int32_t * pos = (int32_t *) attn_mask.kv_pos->data;
+        for (uint32_t c = 0; c < (uint32_t) attn_mask.kv_pos->ne[0]; ++c) {
+            // n_kv is padded to used_max_p1(), so c may be a padding cell past
+            // the last used one, or a cell with no sequence at all: both are -1.
+            if (c < cells.size() && !cells.is_empty(c) && cells.seq_count(c) == 1 &&
+                glimmer_mask_free_packable(cells.seq_get(c), cells.pos_get(c))) {
+                pos[c] = glimmer_mask_free_pack(cells.seq_get(c), cells.pos_get(c));
+            } else {
+                pos[c] = -1;
+            }
+        }
+
+        int32_t * qp = (int32_t *) attn_mask.q_pos->data;
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->n_seq_id && ubatch->seq_id && ubatch->seq_id[i] &&
+                ubatch->n_seq_id[i] == 1 && glimmer_mask_free_packable(ubatch->seq_id[i][0], ubatch->pos[i])) {
+                qp[i] = glimmer_mask_free_pack(ubatch->seq_id[i][0], ubatch->pos[i]);
+            } else {
+                qp[i] = -1;
+            }
+        }
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -1932,6 +2213,43 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+    }
+
+    if (attn_mask.tree) {
+        if (attn_mask.tree->buffer) {
+            GGML_ASSERT(causal_attn && "draft trees need causal attention");
+            GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.tree->buffer) && last_cells.size() == ubatch->n_tokens);
+
+            const bool layout_ok = tree_mask_layout_valid(ubatch);
+
+            int32_t * data = (int32_t *) attn_mask.tree->data;
+            if (layout_ok) {
+                v_cells[0].get_seq_pos(ubatch->seq_id[0][0], data, attn_mask.n_kv);
+            } else {
+                // invalid multi-seq or non-root-first tree: keep the mask empty instead of crashing
+                for (int64_t c = 0; c < attn_mask.n_kv; ++c) {
+                    data[c] = -1;
+                }
+            }
+
+            uint64_t anc[64];
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                const int32_t p = layout_ok ? ubatch->tree_parent[i] : -1;
+                if (p >= 0) {
+                    GGML_ASSERT(p < (int32_t) i);
+                    anc[i] = anc[p] | 1ull << i;
+                } else {
+                    anc[i] = 1ull << i;
+                }
+
+                int32_t * t = data + attn_mask.n_kv + 4*i;
+                t[0] = ubatch->pos[i];
+                t[1] = last_cells[i].second;
+                t[2] = (int32_t) (uint32_t)  anc[i];
+                t[3] = (int32_t) (uint32_t) (anc[i] >> 32);
+            }
+        }
+        return;
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -1984,6 +2302,15 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        if (ubatch->tree_parent) {
+            GGML_ASSERT(causal_attn && "draft trees need causal attention");
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_tree<ggml_fp16_t>(args, last_cells, (ggml_fp16_t *) dst->data);
+            } else {
+                set_input_attn_mask_tree<float>(args, last_cells, (float *) dst->data);
+            }
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -2397,6 +2724,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     io.write(&n_stream, sizeof(n_stream));
 
+    // a sequence id outside the cache is unwritable: emit empty streams instead of cells with no seq_id
+    if (seq_id >= 0 && (uint32_t) seq_id >= n_seq_max) {
+        const uint32_t cell_count = 0;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            io.write(&cell_count, sizeof(cell_count));
+        }
+        return;
+    }
+
     if (io.layout_only()) {
         io.write(&n_swa, sizeof(n_swa));
         io.write(&swa_type, sizeof(swa_type));
@@ -2543,6 +2879,7 @@ const slot_info_vec_t *   sinfos_in) {
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
+    GGML_ASSERT(seq_id == -1 || (uint32_t) seq_id < n_seq_max);
     const auto & cells = v_cells[cr.strm];
 
     for (const auto & range : cr.data) {
@@ -3196,7 +3533,7 @@ bool llama_kv_cache_context::apply() {
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
-    n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    n_kv_rows = UINT32_MAX;
 
     return true;
 }
@@ -3215,7 +3552,22 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+bool llama_kv_cache_context::use_tree_mask(const llama_ubatch & ubatch) const {
+    return kv->use_tree_mask(ubatch);
+}
+
+bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
+    return kv->can_use_compact_mask(ubatch, flash_attn, causal_attn);
+}
+
+int32_t llama_kv_cache_context::get_n_swa() const {
+    return kv->get_n_swa();
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+    if (n_kv_rows == UINT32_MAX) {
+        n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    }
     return n_kv_rows;
 }
 

@@ -127,6 +127,31 @@ public:
         return pos[i] == -1;
     }
 
+    // the positions of the first n cells, -1 for the cells without the sequence
+    void get_seq_pos(llama_seq_id seq_id, llama_pos * dst, uint32_t n) const {
+        std::copy_n(pos.begin(), n, dst);
+        if (seq_pos[seq_id].size() != used.size()) {
+            for (uint32_t i = 0; i < n; ++i) {
+                dst[i] = pos[i] >= 0 && seq[i].test(seq_id) ? pos[i] : -1;
+            }
+        }
+    }
+
+    // true if a used cell cannot be represented by one packed (seq_id, pos) mask-free
+    // entry: it belongs to more than one sequence (e.g. after seq_cp in a unified cache)
+    // or its position does not fit in pos_limit values. Scans the used cells only;
+    // no cached flag is kept, as the seq sets are mutated by several paths (seq_add,
+    // seq_rm, seq_keep, set, pos_add, ...), and a stale flag would mis-attend.
+    // Cells with no sequence are packable as the -1 sentinel, not unpackable.
+    bool has_unpackable_cell(uint32_t pos_limit) const {
+        for (const uint32_t i : used) {
+            if (seq[i].count() > 1 || pos[i] < 0 || (uint32_t) pos[i] >= pos_limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     uint32_t get_used() const {
         return used.size();
     }
