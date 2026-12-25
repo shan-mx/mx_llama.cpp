@@ -287,9 +287,13 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_logits(cur);
 
-    // only for the type and width this was measured with, one block, and if nobody else reads the logits
+    // only for the type and width this was measured with, and if nobody else reads the logits
+    static const int64_t partial_max_tokens = [] {
+        const char * e = getenv("GLIMMER_DFLASH_PARTIAL_MAX");
+        return (e && e[0]) ? (int64_t) atoi(e) : 64;
+    }();
     const ggml_tensor * w = get_lm_head(*this, model);
-    const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= 16 && n_outputs == 0 &&
+    const bool partial = (ggml_draftopt() & 256) && w->type == GGML_TYPE_Q4_U && w->ne[0] == 6656 && n_tokens <= partial_max_tokens && n_outputs == 0 &&
         res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
 
     build_dflash2_selector(*this, model, inp_tokens, partial);

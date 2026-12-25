@@ -235,7 +235,7 @@ static int d2_fuse_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
     const ggml_tensor * conv = g->nodes[i]->op == GGML_OP_DFLASH2_CONV ? g->nodes[i] : nullptr;
     const int in = conv ? i + 1 : i;
     const int64_t n = g->nodes[i]->ne[0];
-    const ggml_tensor * w = n % 64 == 0 && n >= 1024 && n <= 8192 && ggml_nrows(g->nodes[i]) <= 16 ? d2_norm_weight(g, in, n) : nullptr;
+    const ggml_tensor * w = n % 64 == 0 && n >= 1024 && n <= 8192 && ggml_nrows(g->nodes[i]) <= 64 ? d2_norm_weight(g, in, n) : nullptr;
     if (!w) {
         return 0;
     }

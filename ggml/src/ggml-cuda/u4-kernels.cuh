@@ -266,9 +266,14 @@ static __device__ __forceinline__ void u4_prefetch(const u4_first & f, const int
     asm volatile("prefetch.global.L2 [%0];" :: "l"(f.mats.w[im] + (int64_t) tile*f.nu*2048 + line%per*U4_LINE));
 }
 
+template <bool cs = false>
 static __device__ __forceinline__ int4 u4_load(const int4 * p) { // bypasses L1: the weights are read once
     int4 v;
-    asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    if constexpr (cs) {
+        asm volatile("ld.global.cs.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    } else {
+        asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    }
     return v;
 }
 
@@ -288,7 +293,7 @@ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const
 // swiglu: dst = silu(mat 0)*(mat 1), half of the nt tiles belong to each matrix.
 // lora:   dst += lora_b*(lora_a*x), only with one matrix.
 // clamp:  no effect on the result. It stops the compiler from keeping a pointer per load, which decides how many blocks fit into an SM.
-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
+template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, bool cs = false>
 static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
         const __grid_constant__ u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
     extern __shared__ float shmem[];
@@ -339,7 +344,7 @@ static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
         for (int k = 0; k < nt; k++) {
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                x[k][j] = u4_load(xq[k] + (int64_t) (clamp ? min(u, nu - 1) : u)*128 + j*32);
+                x[k][j] = u4_load<cs>(xq[k] + (int64_t) (clamp ? min(u, nu - 1) : u)*128 + j*32);
             }
         }
 

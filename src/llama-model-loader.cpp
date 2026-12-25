@@ -1216,10 +1216,32 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
-// Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it. Off with LLAMA_Q4U=0.
+// Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it.
+// Off with LLAMA_Q4U=0; LLAMA_Q4U=force skips pre-scan in create_tensor (still fully verified on load).
 static bool q4u_enabled() {
     const char * env = getenv("LLAMA_Q4U");
-    return env == nullptr || atoi(env) != 0;
+    return env == nullptr || strcmp(env, "0") != 0;
+}
+
+static bool q4u_force() {
+    const char * env = getenv("LLAMA_Q4U");
+    return env != nullptr && (strcmp(env, "force") == 0 || strcmp(env, "2") == 0);
+}
+
+// GLIMMER_DFLASH_CONV_Q: load-time quantization for BF16 DFlash-2 conv_proj weights
+// values: "q8_0" (default, 0.54% rel err, -104 MB), "q4u" (-164 MB), "0"/"bf16"/"off" (disabled)
+static ggml_type dflash_conv_quant_type() {
+    static const ggml_type t = [] {
+        const char * env = getenv("GLIMMER_DFLASH_CONV_Q");
+        if (!env || !env[0] || strcmp(env, "1") == 0 || strcmp(env, "q8_0") == 0 || strcmp(env, "q8") == 0) {
+            return GGML_TYPE_Q8_0;
+        }
+        if (strcmp(env, "q4u") == 0 || strcmp(env, "q4_u") == 0 || strcmp(env, "q4") == 0) {
+            return GGML_TYPE_Q4_U;
+        }
+        return GGML_TYPE_BF16;
+    }();
+    return t;
 }
 
 struct ggml_tensor * llama_model_loader::create_tensor(
@@ -1458,7 +1480,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // buft can have changed above, and the host buffer type also belongs to the GPU
         buft_dev = ggml_backend_buft_get_device(buft);
-        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
+        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && !no_alloc && !files.empty() && !scale_meta &&
                 buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) && q4u_enabled()) {
             ggml_tensor t_q4u = *t_meta;
             t_q4u.type  = GGML_TYPE_Q4_U;
@@ -1467,13 +1489,52 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             t_q4u.nb[2] = t_q4u.nb[3] = t_q4u.nb[1]*t_q4u.ne[1];
             if (weight_buft_supported(hparams, &t_q4u, nullptr, op, buft, buft_dev)) {
                 const auto & w = require_weight(t_meta->name);
-                auto & mapping = q4u_mappings[w.idx];
-                if (!mapping) {
-                    mapping = std::make_unique<llama_mmap>(files[w.idx].get());
+                bool uniform = false;
+                if (q4u_force()) {
+                    uniform = true;
+                } else if (use_mmap) {
+                    auto & mapping = q4u_mappings[w.idx];
+                    if (!mapping) {
+                        mapping = std::make_unique<llama_mmap>(files[w.idx].get());
+                    }
+                    uniform = q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256);
+                } else {
+                    const int64_t n_blocks = ggml_nelements(t_meta)/256;
+                    if (n_blocks > 0) {
+                        const auto & file = files[w.idx];
+                        uint8_t blk[Q4K_BLOCK_SIZE];
+                        const int64_t probes[3] = { 0, n_blocks/2, n_blocks - 1 };
+                        uniform = true;
+                        for (int p = 0; p < 3 && uniform; ++p) {
+                            if (p > 0 && probes[p] == probes[p - 1]) {
+                                continue;
+                            }
+                            file->seek(w.offs + (size_t) probes[p]*Q4K_BLOCK_SIZE, SEEK_SET);
+                            file->read_raw(blk, Q4K_BLOCK_SIZE);
+                            if (!q4u_is_uniform(blk, 1)) {
+                                uniform = false;
+                            }
+                        }
+                    }
                 }
-                if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
+                if (uniform) {
                     *t_meta = t_q4u;
                 }
+            }
+        }
+
+        // Load-time quantization of BF16 DFlash-2 conv_proj matrices (221.5 MB -> 117.7 MB Q8_0 or 57.5 MB Q4_U)
+        const ggml_type conv_qt = dflash_conv_quant_type();
+        if (conv_qt != GGML_TYPE_BF16 && t_meta->type == GGML_TYPE_BF16 && op == GGML_OP_MUL_MAT && !no_alloc && !files.empty() && !scale_meta &&
+                strstr(t_meta->name, "conv_proj.weight") != nullptr && t_meta->ne[0] % 256 == 0 && t_meta->ne[1] % 16 == 0 &&
+                buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev)) {
+            ggml_tensor t_conv = *t_meta;
+            t_conv.type  = conv_qt;
+            t_conv.nb[0] = ggml_type_size(conv_qt);
+            t_conv.nb[1] = ggml_row_size(conv_qt, t_conv.ne[0]);
+            t_conv.nb[2] = t_conv.nb[3] = t_conv.nb[1]*t_conv.ne[1];
+            if (weight_buft_supported(hparams, &t_conv, nullptr, op, buft, buft_dev)) {
+                *t_meta = t_conv;
             }
         }
 
@@ -1900,6 +1961,7 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    size_t n_q4u_loaded = 0;
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1947,11 +2009,35 @@ bool llama_model_loader::load_all_data(
                     const size_t  nb = n*nu*16; // blocks
                     const size_t  ib = i*nu*16;
                     const size_t  nt = n_groups*nu*16;
-                    q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132);
+                    if (!q4u_from_q4k_checked(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), tmp.data() + nb*132)) {
+                        throw std::runtime_error(format("tensor '%s' is not uniform Q4_K; rerun with LLAMA_Q4U=0", ggml_get_name(cur)));
+                    }
                     ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
                     ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
                     ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib,     nb);
                 }
+                n_q4u_loaded++;
+                size_done += n_size;
+                continue;
+            }
+
+            if (weight->tensor->type == GGML_TYPE_BF16 && (cur->type == GGML_TYPE_Q8_0 || cur->type == GGML_TYPE_Q4_U)) {
+                if (cur->type == GGML_TYPE_Q8_0) {
+                    const int64_t n_blocks32 = ggml_nelements(cur)/32;
+                    std::vector<uint8_t> tmp(n_size);
+                    q8_0_from_bf16((const uint16_t *) data, n_blocks32, tmp.data());
+                    ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
+                } else {
+                    const int64_t nu       = cur->ne[0]/256;
+                    const int64_t n_groups = cur->ne[1]/16;
+                    const size_t  nt       = (size_t) n_groups*nu*16;
+                    std::vector<uint8_t> tmp(nt*133);
+                    q4u_from_bf16((const uint16_t *) data, nu, n_groups, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nt*128), tmp.data() + nt*132);
+                    ggml_backend_tensor_set(cur, tmp.data(),          0,      nt*128);
+                    ggml_backend_tensor_set(cur, tmp.data() + nt*128, nt*128, nt*4);
+                    ggml_backend_tensor_set(cur, tmp.data() + nt*132, nt*132, nt);
+                }
+                n_q4u_loaded++;
                 size_done += n_size;
                 continue;
             }
@@ -1983,6 +2069,106 @@ bool llama_model_loader::load_all_data(
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
                     }));
                 }
+            } else if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
+                const int64_t nu        = cur->ne[0]/256;
+                const int64_t n_groups  = cur->ne[1]/16;
+                const size_t  nt        = (size_t) n_groups*nu*16;
+                const int64_t max_bytes = upload_backend ? std::min<int64_t>(32*1024*1024, (int64_t) buffer_size) : 32*1024*1024;
+                const int64_t n_slice   = std::clamp<int64_t>(max_bytes/(nu*16*133), 1, n_groups);
+                const size_t  align     = file->read_alignment();
+                const bool    use_async = upload_backend != nullptr && !bufs.empty() && cur->buffer &&
+                    ggml_backend_buffer_get_type(cur->buffer) == ggml_backend_buffer_get_type(bufs[0]) &&
+                    (size_t) n_slice*nu*16*133 <= buffer_size;
+                std::vector<uint8_t> tmp_sync;
+                if (!use_async) {
+                    tmp_sync.resize((size_t) n_slice*nu*16*133);
+                }
+                for (int64_t i = 0; i < n_groups; i += n_slice) {
+                    const int64_t n           = std::min(n_slice, n_groups - i);
+                    const size_t  nb          = (size_t) n*nu*16;
+                    const size_t  ib          = (size_t) i*nu*16;
+                    const size_t  slice_off   = weight->offs + ib*Q4K_BLOCK_SIZE;
+                    const size_t  slice_len   = nb*Q4K_BLOCK_SIZE;
+                    const size_t  aligned_off = slice_off & ~(align - 1);
+                    const size_t  pad         = slice_off - aligned_off;
+                    const size_t  read_size   = (pad + slice_len + align - 1) & ~(align - 1);
+                    const size_t  buf_size    = read_size + align - 1;
+
+                    const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                    if (!read_buf || read_buf_size < buf_size) {
+                        read_buf.reset();
+                        read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                        if (!read_buf) {
+                            throw std::runtime_error(format("failed to allocate a %zu-byte Q4_U staging buffer", buf_size));
+                        }
+                    }
+                    uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                    file->seek(aligned_off, SEEK_SET);
+                    file->read_raw_unsafe(read_dst, read_size);
+
+                    const uint8_t * src_q4k = read_dst + pad;
+                    if (check_tensors && !ggml_validate_row_data(weight->tensor->type, src_q4k, slice_len)) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+
+                    if (use_async) {
+                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        uint8_t * dst = (uint8_t *) host_ptrs[buffer_idx];
+                        if (!q4u_from_q4k_checked(src_q4k, nu, n, (uint32_t *) dst, (uint32_t *) (dst + nb*128), dst + nb*132)) {
+                            throw std::runtime_error(format("tensor '%s' is not uniform Q4_K; rerun with LLAMA_Q4U=0", ggml_get_name(cur)));
+                        }
+                        ggml_backend_tensor_set_async(upload_backend, cur, dst,          ib*128,          nb*128);
+                        ggml_backend_tensor_set_async(upload_backend, cur, dst + nb*128, nt*128 + ib*4,   nb*4);
+                        ggml_backend_tensor_set_async(upload_backend, cur, dst + nb*132, nt*132 + ib,     nb);
+                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        buffer_idx = (buffer_idx + 1) % n_buffers;
+                    } else {
+                        if (!q4u_from_q4k_checked(src_q4k, nu, n, (uint32_t *) tmp_sync.data(), (uint32_t *) (tmp_sync.data() + nb*128), tmp_sync.data() + nb*132)) {
+                            throw std::runtime_error(format("tensor '%s' is not uniform Q4_K; rerun with LLAMA_Q4U=0", ggml_get_name(cur)));
+                        }
+                        ggml_backend_tensor_set(cur, tmp_sync.data(),          ib*128,          nb*128);
+                        ggml_backend_tensor_set(cur, tmp_sync.data() + nb*128, nt*128 + ib*4,   nb*4);
+                        ggml_backend_tensor_set(cur, tmp_sync.data() + nb*132, nt*132 + ib,     nb);
+                    }
+                }
+                n_q4u_loaded++;
+            } else if (weight->tensor->type == GGML_TYPE_BF16 && (cur->type == GGML_TYPE_Q8_0 || cur->type == GGML_TYPE_Q4_U)) {
+                const size_t src_bytes   = ggml_nbytes(weight->tensor);
+                const size_t align       = file->read_alignment();
+                const size_t aligned_off = weight->offs & ~(align - 1);
+                const size_t pad         = weight->offs - aligned_off;
+                const size_t read_size   = (pad + src_bytes + align - 1) & ~(align - 1);
+                const size_t buf_size    = read_size + align - 1;
+
+                const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                if (!read_buf || read_buf_size < buf_size) {
+                    read_buf.reset();
+                    read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                    if (!read_buf) {
+                        throw std::runtime_error(format("failed to allocate a %zu-byte conv_proj staging buffer", buf_size));
+                    }
+                }
+                uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                file->seek(aligned_off, SEEK_SET);
+                file->read_raw_unsafe(read_dst, read_size);
+                const uint16_t * src_bf16 = (const uint16_t *) (read_dst + pad);
+
+                if (cur->type == GGML_TYPE_Q8_0) {
+                    const int64_t n_blocks32 = ggml_nelements(cur)/32;
+                    std::vector<uint8_t> tmp(n_size);
+                    q8_0_from_bf16(src_bf16, n_blocks32, tmp.data());
+                    ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
+                } else {
+                    const int64_t nu       = cur->ne[0]/256;
+                    const int64_t n_groups = cur->ne[1]/16;
+                    const size_t  nt       = (size_t) n_groups*nu*16;
+                    std::vector<uint8_t> tmp(nt*133);
+                    q4u_from_bf16(src_bf16, nu, n_groups, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nt*128), tmp.data() + nt*132);
+                    ggml_backend_tensor_set(cur, tmp.data(),          0,      nt*128);
+                    ggml_backend_tensor_set(cur, tmp.data() + nt*128, nt*128, nt*4);
+                    ggml_backend_tensor_set(cur, tmp.data() + nt*132, nt*132, nt);
+                }
+                n_q4u_loaded++;
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
                 if (upload_backend) {
@@ -2080,6 +2266,11 @@ bool llama_model_loader::load_all_data(
         ggml_backend_buffer_free(buf);
     }
     ggml_backend_free(upload_backend);
+
+    if (n_q4u_loaded > 0) {
+        LLAMA_LOG_INFO("%s: loaded %zu Q4_U tensors (mmap=%d, dio=%d, async=%d)\n",
+            __func__, n_q4u_loaded, (int) use_mmap, (int) use_direct_io, (int) (upload_backend != nullptr));
+    }
 
     // check validation results
     bool validation_failed = false;

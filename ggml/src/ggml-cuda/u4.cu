@@ -1,5 +1,6 @@
 #include "u4.cuh"
 #include "u4-kernels.cuh"
+#include "u4-prefill.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -58,10 +59,10 @@ struct u4_kernel {
     int nbytes_shared;
 };
 
-template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
+template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false, bool cs = false>
 static u4_kernel<P> u4_get_kernel() {
     static const u4_kernel<P> k = [] {
-        u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
+        u4_kernel<P> r = { u4_mul_mat<P, ncg, nt, nw, nv, clamp, swiglu, lora, part, cs>, ncg, (swiglu ? nt/2 : nt)*nv, nw*nv,
             std::max(1, (nw - 1)*nv*nt*ncg*4*32)*(int) sizeof(float) };
         CUDA_CHECK(cudaFuncSetAttribute(r.fn, cudaFuncAttributeMaxDynamicSharedMemorySize, r.nbytes_shared));
         return r;
@@ -300,9 +301,154 @@ static u4_kernel<P> u4_select(const int ncol, const bool swiglu, const bool lora
     }
 }
 
+static int u4_env_int(const char * name, const int def) {
+    const char * e = getenv(name);
+    return e && e[0] ? atoi(e) : def;
+}
+
+static bool u4_sm89_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GLIMMER_SM89_U4");
+        if (e && e[0]) {
+            return atoi(e) != 0;
+        }
+        return ggml_cuda_info().devices[0].cc == GGML_CUDA_CC_ADA_LOVELACE;
+    }();
+    return enabled;
+}
+
+// Ada Lovelace / RTX 4090 (sm_89, 128 SMs, 72 MB L2) kernel selector with runtime tuning hooks.
+// Autotuned RTX 4090 defaults: SWIGLU=4 (nt=2,nw=1,nv=2 zero-sync), LORA=2 (nt=1,nw=3),
+// SMALL=2 (nt=1,nw=3), CS=1 (ld.global.cs evict-first to keep 43.4 MB SWA KV hot in 72 MB L2).
+// GLIMMER_SM89_U4=0 or GLIMMER_U4_{SWIGLU,LORA,SMALL,CS} allow live A/B sweeps without recompiling.
+static u4_kernel<3> u4_select_sm89_p3(const int ncol, const bool swiglu, const bool lora, const int total_tiles) {
+    const int ncg = u4_ncg(ncol, swiglu, lora);
+    static const int  cfg_swiglu = u4_env_int("GLIMMER_U4_SWIGLU", 4);
+    static const int  cfg_lora   = u4_env_int("GLIMMER_U4_LORA",   2);
+    static const int  cfg_small  = u4_env_int("GLIMMER_U4_SMALL",  2);
+    static const bool use_cs     = u4_env_int("GLIMMER_U4_CS",     1) != 0;
+
+    if (swiglu) {
+        if (ncg == 2) {
+            const int c = cfg_swiglu >= 0 ? cfg_swiglu : 0;
+            if (use_cs) {
+                switch (c) {
+                    case 1:  return u4_get_kernel<3, 2, 2, 2, 1, true, true, false, false, true>();
+                    case 4:  return u4_get_kernel<3, 2, 2, 1, 2, true, true, false, false, true>();
+                    default: return u4_get_kernel<3, 2, 4, 2, 1, true, true, false, false, true>();
+                }
+            }
+            switch (c) {
+                case 1:  return u4_get_kernel<3, 2, 2, 2, 1, true, true, false>();
+                case 2:  return u4_get_kernel<3, 2, 2, 4, 1, true, true, false>();
+                case 3:  return u4_get_kernel<3, 2, 4, 4, 1, true, true, false>();
+                case 4:  return u4_get_kernel<3, 2, 2, 1, 2, true, true, false>();
+                case 5:  return u4_get_kernel<3, 2, 2, 1, 1, true, true, false>();
+                default: return u4_get_kernel<3, 2, 4, 2, 1, true, true, false>();
+            }
+        }
+        if (ncg == 4 && ncol <= 32) {
+            const int c = cfg_swiglu >= 0 ? cfg_swiglu : 0;
+            switch (c) {
+                case 1:  return u4_get_kernel<3, 4, 2, 2, 1, true, true, false>();
+                case 3:  return u4_get_kernel<3, 4, 4, 4, 1, true, true, false>();
+                case 4:  return u4_get_kernel<3, 4, 2, 1, 2, true, true, false>();
+                default: return u4_get_kernel<3, 4, 4, 2, 1, true, true, false>();
+            }
+        }
+        return u4_select<3>(ncol, swiglu, lora);
+    }
+
+    if (lora) {
+        if (ncg == 2) {
+            const int c = cfg_lora >= 0 ? cfg_lora : 2; // nt=1, nw=3 -> 256/416 blocks on 128 SMs
+            if (use_cs) {
+                switch (c) {
+                    case 2:  return u4_get_kernel<3, 2, 1, 3, 1, false, false, true, false, true>();
+                    case 3:  return u4_get_kernel<3, 2, 1, 4, 1, false, false, true, false, true>();
+                    default: return u4_get_kernel<3, 2, 2, 3, 1, false, false, true, false, true>();
+                }
+            }
+            switch (c) {
+                case 1:  return u4_get_kernel<3, 2, 1, 2, 1, false, false, true>();
+                case 2:  return u4_get_kernel<3, 2, 1, 3, 1, false, false, true>();
+                case 3:  return u4_get_kernel<3, 2, 1, 4, 1, false, false, true>();
+                case 4:  return u4_get_kernel<3, 2, 1, 1, 1, false, false, true>();
+                case 6:  return u4_get_kernel<3, 2, 2, 4, 1, false, false, true>();
+                default: return u4_get_kernel<3, 2, 2, 3, 1, false, false, true>();
+            }
+        }
+        if (ncg == 4 && ncol <= 32) {
+            const int c = cfg_lora >= 0 ? cfg_lora : 3; // nt=1, nw=4 fixes 3090 nt=3 (86/139 blks on 128 SMs)
+            switch (c) {
+                case 2:  return u4_get_kernel<3, 4, 1, 3, 1, true, false, true>();
+                case 3:  return u4_get_kernel<3, 4, 1, 4, 1, true, false, true>();
+                case 5:  return u4_get_kernel<3, 4, 2, 2, 1, true, false, true>();
+                case 6:  return u4_get_kernel<3, 4, 2, 4, 1, true, false, true>();
+                default: return u4_get_kernel<3, 4, 3, 4, 1, true, false, true>();
+            }
+        }
+        return u4_select<3>(ncol, swiglu, lora);
+    }
+
+    // Plain Q4_U matmuls: large output.weight (>=1024 tiles) already hits 905 GB/s; tune smaller projections (<1024 tiles)
+    const bool is_small = total_tiles > 0 && total_tiles < 1024;
+    if (ncg == 2) {
+        const int c = is_small ? (cfg_small >= 0 ? cfg_small : 2) : 0;
+        if (use_cs) {
+            switch (c) {
+                case 2:  return u4_get_kernel<3, 2, 1, 3, 1, false, false, false, false, true>();
+                case 3:  return u4_get_kernel<3, 2, 1, 4, 1, false, false, false, false, true>();
+                default: return u4_get_kernel<3, 2, 2, 3, 1, false, false, false, false, true>();
+            }
+        }
+        switch (c) {
+            case 1:  return u4_get_kernel<3, 2, 1, 2, 1, false, false, false>();
+            case 2:  return u4_get_kernel<3, 2, 1, 3, 1, false, false, false>();
+            case 3:  return u4_get_kernel<3, 2, 1, 4, 1, false, false, false>();
+            case 4:  return u4_get_kernel<3, 2, 1, 1, 1, false, false, false>();
+            case 6:  return u4_get_kernel<3, 2, 2, 4, 1, false, false, false>();
+            default: return u4_get_kernel<3, 2, 2, 3, 1, false, false, false>();
+        }
+    }
+    if (ncg == 3 && is_small) {
+        const int c = cfg_small >= 0 ? cfg_small : 6;
+        switch (c) {
+            case 3:  return u4_get_kernel<3, 3, 1, 4, 1, true, false, false>();
+            case 6:  return u4_get_kernel<3, 3, 2, 4, 1, true, false, false>();
+            default: return u4_get_kernel<3, 3, 4, 4, 1, true, false, false>();
+        }
+    }
+    if (ncg == 4 && ncol <= 32) {
+        const int c = is_small ? (cfg_small >= 0 ? cfg_small : 3) : 0;
+        switch (c) {
+            case 2:  return u4_get_kernel<3, 4, 1, 3, 1, true, false, false>();
+            case 3:  return u4_get_kernel<3, 4, 1, 4, 1, true, false, false>();
+            case 6:  return u4_get_kernel<3, 4, 2, 4, 1, true, false, false>();
+            default: return u4_get_kernel<3, 4, 2, 3, 1, true, false, false>();
+        }
+    }
+    return u4_select<3>(ncol, swiglu, lora);
+}
+
 template <int P>
 static u4_kernel<P> u4_select(const ggml_cuda_u4_plan & plan) {
-    return plan.mats.n_units ? u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>() : u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
+    if (plan.mats.n_units) {
+        if (plan.ncol > 16) {
+            return u4_get_kernel<P, 4, 4, 4, 1, true, false, false, true>();
+        }
+        return u4_get_kernel<P, 2, 4, 4, 1, true, false, false, true>();
+    }
+    if constexpr (P == 3) {
+        if (u4_sm89_enabled() && plan.ncol <= 32) {
+            int total_tiles = 0;
+            for (int i = 0; i < (plan.swiglu ? 1 : plan.mats.n); ++i) {
+                total_tiles += plan.mats.tiles[i];
+            }
+            return u4_select_sm89_p3(plan.ncol, plan.swiglu, plan.lora_a != nullptr, total_tiles);
+        }
+    }
+    return u4_select<P>(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
 }
 
 bool ggml_cuda_u4_supported(const ggml_tensor * op) {
@@ -362,7 +508,7 @@ static void u4_set_x(ggml_cuda_u4_plan & plan, const ggml_tensor * x) {
     plan.x    = x;
     plan.nu   = x->ne[0]/256;
     plan.ncol = ggml_nrows(x);
-    plan.ncg  = plan.mats.n_units ? 2 : u4_ncg(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
+    plan.ncg  = plan.mats.n_units ? (plan.ncol > 16 ? 4 : 2) : u4_ncg(plan.ncol, plan.swiglu, plan.lora_a != nullptr);
 }
 
 static int u4_groups(const ggml_cuda_u4_plan & plan) { // groups of 8 columns in all sets
@@ -373,8 +519,185 @@ size_t ggml_cuda_u4_act_size(const ggml_cuda_u4_plan & plan) {
     return (size_t) plan.nu*u4_groups(plan)*(ggml_cuda_u4_planes() == 3 ? sizeof(u4_act<3>) : sizeof(u4_act<4>));
 }
 
+
+// GLIMMER_U4_P2: 0 = off, 1/auto/unset = sm_89 W4A8 S8-LOP3 big-tile prefill for ncol > 64 (default), 2 = ncol >= 64, >2 = explicit min ncol.
+static int u4_p2_min_ncol() {
+    static const int min_ncol = [] {
+        const char * e = getenv("GLIMMER_U4_P2");
+        if (e == nullptr || !e[0] || strcmp(e, "1") == 0 || strcmp(e, "auto") == 0) {
+            return 65;
+        }
+        const int v = atoi(e);
+        if (v <= 0) {
+            return INT_MAX;
+        }
+        return v == 2 ? 64 : v;
+    }();
+    return min_ncol;
+}
+
+static bool u4_p2_chain_enabled() {
+    static const bool en = [] {
+        const char * e = getenv("GLIMMER_U4_P2_CHAIN");
+        return e == nullptr || !e[0] || atoi(e) != 0;
+    }();
+    return en;
+}
+
+bool ggml_cuda_u4_p2_wants(const ggml_cuda_u4_plan & plan) {
+    return plan.mats.n_units == 0 && plan.nu > 0 && plan.ncol >= u4_p2_min_ncol();
+}
+
+static bool u4_p2_wants(const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source) {
+    return source == nullptr && ggml_cuda_u4_p2_wants(plan);
+}
+
+int ggml_cuda_u4_p2_ncg_total(const int ncol) {
+    constexpr int NCG_BLK = 8; // WN(2) * NCG_W(4) = 8 groups = 64 cols/block
+    const int nsets = (ncol + 8 * NCG_BLK - 1) / (8 * NCG_BLK);
+    return nsets * NCG_BLK;
+}
+
+size_t ggml_cuda_u4_p2_aq_bytes(const ggml_cuda_u4_plan & plan) {
+    const int ncg_total = ggml_cuda_u4_p2_ncg_total(plan.ncol);
+    return (size_t) plan.nu * ncg_total * sizeof(u4_act_p2_q);
+}
+
+size_t ggml_cuda_u4_p2_act_bytes(const ggml_cuda_u4_plan & plan) {
+    const int ncg_total = ggml_cuda_u4_p2_ncg_total(plan.ncol);
+    const size_t aq_bytes = (size_t) plan.nu * ncg_total * sizeof(u4_act_p2_q);
+    const size_t as_bytes = (((size_t) plan.nu * ncg_total * sizeof(u4_act_p2_s)) + 255) & ~size_t(255);
+    const size_t lt_bytes = plan.lora_a ? (((size_t) plan.ncol * sizeof(float) + 255) & ~size_t(255)) : 0;
+    return aq_bytes + as_bytes + lt_bytes;
+}
+
+static void u4_p2_launch_gemm(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, void * act_buf, const bool swiglu_out_f16) {
+    constexpr int WM = 2, WN = 2, NT = 4, NCG_W = 4, MB = 2;
+    constexpr int NCG_BLK = WN * NCG_W; // 8 (64 cols/block)
+    const int ncg_total = ggml_cuda_u4_p2_ncg_total(plan.ncol);
+    const int nsets     = ncg_total / NCG_BLK;
+    const size_t aq_bytes = (size_t) plan.nu * ncg_total * sizeof(u4_act_p2_q);
+    const size_t as_bytes = (((size_t) plan.nu * ncg_total * sizeof(u4_act_p2_s)) + 255) & ~size_t(255);
+
+    char * base = (char *) act_buf;
+    const u4_act_p2_q * aq = (const u4_act_p2_q *) base;
+    const u4_act_p2_s * as = (const u4_act_p2_s *) (base + aq_bytes);
+    float             * lt = plan.lora_a ? (float *) (base + aq_bytes + as_bytes) : nullptr;
+
+    if (plan.lora_a) {
+        u4_p2_reduce_lora<<<(plan.ncol + 255) / 256, 256, 0, ctx.stream()>>>(
+            as, lt, plan.nu, ncg_total, plan.ncol, plan.lora_scale);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    constexpr int NR_SW = (NT / 2) * WM; // 4 tiles = 64 rows
+    constexpr int NR_PL = NT * WM;       // 8 tiles = 128 rows
+    constexpr int smem  = 4 * (WM * NT * 32 + NCG_BLK * 32) * 16; // 32,768 B (4-stage cp.async)
+
+    if (plan.swiglu) {
+        const int mblks = (plan.mats.tiles[0] + NR_SW - 1) / NR_SW;
+        if (swiglu_out_f16) {
+            u4_mul_mat_p2_s8_stg4<WM, WN, NT, NCG_W, MB, true, false, true>
+                <<<dim3(nsets, mblks), dim3(32, WM * WN), smem, ctx.stream()>>>(
+                    plan.mats, aq, as, nullptr, nullptr, plan.nu, plan.ncol, mblks, nsets);
+        } else {
+            u4_mul_mat_p2_s8_stg4<WM, WN, NT, NCG_W, MB, true, false, false>
+                <<<dim3(nsets, mblks), dim3(32, WM * WN), smem, ctx.stream()>>>(
+                    plan.mats, aq, as, nullptr, nullptr, plan.nu, plan.ncol, mblks, nsets);
+        }
+    } else {
+        int mblks = 0;
+        for (int i = 0; i < plan.mats.n; ++i) {
+            mblks += (plan.mats.tiles[i] + NR_PL - 1) / NR_PL;
+        }
+        if (plan.lora_a) {
+            u4_mul_mat_p2_s8_stg4<WM, WN, NT, NCG_W, MB, false, true, false>
+                <<<dim3(nsets, mblks), dim3(32, WM * WN), smem, ctx.stream()>>>(
+                    plan.mats, aq, as, plan.lora_b, lt, plan.nu, plan.ncol, mblks, nsets);
+        } else {
+            u4_mul_mat_p2_s8_stg4<WM, WN, NT, NCG_W, MB, false, false, false>
+                <<<dim3(nsets, mblks), dim3(32, WM * WN), smem, ctx.stream()>>>(
+                    plan.mats, aq, as, nullptr, nullptr, plan.nu, plan.ncol, mblks, nsets);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_u4_p2_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, void * act_buf) {
+    u4_p2_launch_gemm(ctx, plan, act_buf, false);
+}
+
+static bool u4_p2_match_ffn_down(const ggml_cgraph * cgraph, const ggml_cuda_u4_plan & plan_sw, ggml_cuda_u4_plan & plan_down) {
+    if (!u4_p2_chain_enabled() || !plan_sw.swiglu) {
+        return false;
+    }
+    const ggml_tensor * glu = cgraph->nodes[plan_sw.last];
+    if ((glu->flags & GGML_TENSOR_FLAG_OUTPUT) || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    int j = plan_sw.last + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || !ggml_cuda_u4_make_plan(cgraph, j, plan_down)) {
+        return false;
+    }
+    if (plan_down.swiglu || plan_down.mats.n != 1 || !ggml_cuda_u4_p2_wants(plan_down)) {
+        return false;
+    }
+    if (plan_down.x != glu || plan_down.ncol != plan_sw.ncol || plan_down.nu * 256 != glu->ne[0]) {
+        return false;
+    }
+    if (ggml_node_get_use_count(cgraph, plan_sw.last) != plan_down.n_reads) {
+        return false;
+    }
+    return true;
+}
+
+int ggml_cuda_u4_p2_launch_chain(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_u4_plan & plan, void * act_buf) {
+    ggml_cuda_u4_plan plan_down;
+    if (cgraph && u4_p2_match_ffn_down(cgraph, plan, plan_down)) {
+        // SwiGLU writes half-bandwidth FP16 into glu->data -> u4_quantize_p2_f16 -> ffn_down (+ LoRA)!
+        u4_p2_launch_gemm(ctx, plan, act_buf, true);
+
+        const int ncg_dn = ggml_cuda_u4_p2_ncg_total(plan_down.ncol);
+        ggml_cuda_pool_alloc<char> buf_dn(ctx.pool(), ggml_cuda_u4_p2_act_bytes(plan_down));
+        u4_act_p2_q * aq_dn = (u4_act_p2_q *) buf_dn.get();
+        u4_act_p2_s * as_dn = (u4_act_p2_s *) (buf_dn.get() + ggml_cuda_u4_p2_aq_bytes(plan_down));
+
+        const ggml_tensor * glu = cgraph->nodes[plan.last];
+        u4_quantize_p2_f16<<<dim3(plan_down.nu, ncg_dn), dim3(32, 8), 0, ctx.stream()>>>(
+            (const half *) glu->data, glu->ne[0], plan_down.lora_a,
+            aq_dn, as_dn, plan_down.nu, ncg_dn, plan_down.ncol);
+        CUDA_CHECK(cudaGetLastError());
+
+        u4_p2_launch_gemm(ctx, plan_down, buf_dn.get(), false);
+        return plan_down.last;
+    }
+    u4_p2_launch_gemm(ctx, plan, act_buf, false);
+    return plan.last;
+}
+
+static int u4_run_p2_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_u4_plan & plan) {
+    const int ncg_total = ggml_cuda_u4_p2_ncg_total(plan.ncol);
+    ggml_cuda_pool_alloc<char> buf(ctx.pool(), ggml_cuda_u4_p2_act_bytes(plan));
+    u4_act_p2_q * aq = (u4_act_p2_q *) buf.get();
+    u4_act_p2_s * as = (u4_act_p2_s *) (buf.get() + ggml_cuda_u4_p2_aq_bytes(plan));
+
+    u4_quantize_p2<<<dim3(plan.nu, ncg_total), dim3(32, 8), 0, ctx.stream()>>>(
+        (const float *) plan.x->data, plan.x->nb[1] / sizeof(float), plan.lora_a,
+        aq, as, plan.nu, ncg_total, plan.ncol);
+    CUDA_CHECK(cudaGetLastError());
+
+    return ggml_cuda_u4_p2_launch_chain(ctx, cgraph, plan, buf.get());
+}
+
 // The activations are quantized before dst is written, so dst can overlap src1.
 static void u4_run(ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const ggml_cuda_u4_source * source = nullptr) {
+    if (u4_p2_wants(plan, source)) {
+        u4_run_p2_prefill(ctx, nullptr, plan);
+        return;
+    }
     ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
     if (source) {
         (*source)(act.get(), plan.nu, plan.ncg, u4_groups(plan));
@@ -444,7 +767,7 @@ void ggml_cuda_u4_mul_vec(cudaStream_t stream, const ggml_tensor * w, const floa
 }
 
 void ggml_cuda_u4_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const uint32_t units, const u4_row * rows, const float * coef, u4_max * maxima) {
-    GGML_ASSERT(ggml_nrows(dst) <= 16);
+    GGML_ASSERT(ggml_nrows(dst) <= 64);
     ggml_cuda_u4_plan plan;
     u4_add(plan.mats, dst, dst);
     plan.mats.maxima = maxima;
@@ -549,6 +872,9 @@ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     ggml_cuda_u4_plan plan;
     if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i || (source && plan.lora_a)) {
         return 0;
+    }
+    if (u4_p2_wants(plan, source)) {
+        return u4_run_p2_prefill(ctx, cgraph, plan) - i;
     }
     u4_run(ctx, plan, source);
     return plan.last - i;

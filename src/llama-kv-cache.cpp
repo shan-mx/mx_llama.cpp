@@ -1401,18 +1401,43 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+static uint32_t glimmer_kv_pad(uint32_t used, uint32_t cells_size) {
+    static const int mode = [] {
+        const char * e = getenv("GLIMMER_KV_PAD");
+        return (e && e[0]) ? atoi(e) : 1;
+    }();
+    if (mode <= 0 || !(ggml_loopopt() & 16)) {
+        return (ggml_loopopt() & 16) && used > 4096 ? 512u : 256u;
+    }
+    if (mode >= 256) {
+        return (uint32_t) GGML_PAD(mode, 256);
+    }
+    // Small caches (e.g. DFlash-2 draft KV <= 4096 cells where dflash2-attn caps k->ne[1] <= 4096)
+    if (cells_size <= 4096) {
+        return 1024u;
+    }
+    if (used <= 2048) {
+        return 512u;
+    }
+    if (used <= 16384) {
+        return 1024u;
+    }
+    if (used <= 32768) {
+        return 2048u;
+    }
+    return 4096u;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
     // a long context grows in larger steps: each one costs a new graph for every batch shape
-    const uint32_t n_pad_min = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        const uint32_t n_pad = (ggml_loopopt() & 16) && cells.used_max_p1() > 4096 ? 512 : n_pad_min;
+        const uint32_t n_pad = glimmer_kv_pad(cells.used_max_p1(), cells.size());
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
@@ -1557,8 +1582,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -1572,6 +1595,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
+
+    const uint32_t n_pad_cur = glimmer_kv_pad(n_max, get_size());
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)

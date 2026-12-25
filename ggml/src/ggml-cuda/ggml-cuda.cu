@@ -902,17 +902,22 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 
 #ifdef USE_CUDA_GRAPH
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
-        next_graph_eviction_time = time_now + 10'000'000;
+    static const int64_t evict_us = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_EVICT_SEC");
+        const int64_t sec = (e && e[0]) ? std::max<int64_t>(5, atoi(e)) : 600;
+        return sec * 1'000'000;
+    }();
+    // Give all cached graphs evict_us to be reused after an idle period, without updating each graph.
+    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= evict_us) {
+        next_graph_eviction_time = time_now + evict_us;
     }
     last_graph_use_time = time_now;
 
-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
+    // Sweep periodically during active use, evicting graphs unused for at least evict_us.
     if (time_now >= next_graph_eviction_time) {
-        next_graph_eviction_time = time_now + 5'000'000;
+        next_graph_eviction_time = time_now + std::min<int64_t>(evict_us / 2, 30'000'000);
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= evict_us) {
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;

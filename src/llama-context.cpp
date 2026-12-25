@@ -2778,7 +2778,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ~slot_guard() { if (ctx) { ctx->sched_slot_swap(i); } }
     } slot = { nullptr, 0 };
     const bool is_tree = n_tokens_all > 1 && batch_inp.tokens[1].tree_parent >= 0;
-    if (has_embd_row ? (ggml_loopopt() & 4) : is_tree && (ggml_loopopt() & 8) && !cparams.pipeline_parallel) {
+    const bool is_draft = cparams.ctx_other != nullptr && n_tokens_all > 1 && n_tokens_all <= 64 && n_tokens_all % 8 == 0;
+    if (has_embd_row ? (ggml_loopopt() & 4) : (is_tree || is_draft) && (ggml_loopopt() & 8) && !cparams.pipeline_parallel) {
         const bool own = (ggml_loopopt() & 8) && n_tokens_all <= 64 && n_tokens_all % 8 == 0;
         slot.i   = sched_slot_get((has_embd_row ? 1 << 16 : 0) + (own ? n_tokens_all : 0));
         slot.ctx = this;

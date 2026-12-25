@@ -50,6 +50,14 @@ int      ggml_cuda_u4_planes   ();
 size_t   ggml_cuda_u4_act_size (const ggml_cuda_u4_plan & plan); // bytes of the quantized activations
 bool     ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, int i, ggml_cuda_u4_plan & plan);
 void     ggml_cuda_u4_launch   (ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, const void * act);
+// sm_89 W4A8 S8-LOP3 big-tile prefill helpers (shared with smallops.cu)
+bool     ggml_cuda_u4_p2_wants       (const ggml_cuda_u4_plan & plan);
+int      ggml_cuda_u4_p2_ncg_total   (int ncol);
+size_t   ggml_cuda_u4_p2_act_bytes   (const ggml_cuda_u4_plan & plan);
+size_t   ggml_cuda_u4_p2_aq_bytes    (const ggml_cuda_u4_plan & plan);
+void     ggml_cuda_u4_p2_launch      (ggml_backend_cuda_context & ctx, const ggml_cuda_u4_plan & plan, void * act_buf);
+int      ggml_cuda_u4_p2_launch_chain(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const ggml_cuda_u4_plan & plan, void * act_buf);
+
 u4_first ggml_cuda_u4_first    (const ggml_cuda_u4_plan & plan, int & lines); // GGML_CUDA_U4_PREFETCH: KiB, default 2048, 0 turns it off
 
 // calls fn(act, P) with the type of the activations in use

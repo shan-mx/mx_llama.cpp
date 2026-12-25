@@ -1718,7 +1718,7 @@ static __global__ void smallops_attn_combine(
 // (smallops.cu), and the combine kernel takes n_chunks as a parameter, so
 // raising n_chunks cannot overflow a fixed buffer; the clamp to n_batches
 // keeps every chunk non-empty (k_beg < k_end in the kernels).
-static int so_attn_chunks(const int n_rows, const int n_batches, const int attn_w) {
+static int so_attn_chunks(const int n_rows, const int n_batches, const int attn_w, const int device_nsm = 82) {
     if (n_batches <= 0) {
         return 1;
     }
@@ -1726,14 +1726,21 @@ static int so_attn_chunks(const int n_rows, const int n_batches, const int attn_
         const char * e = getenv("GLIMMER_SM86_CHUNKS");
         return e == nullptr || atoi(e) != 0;
     }();
+    static const bool dynamic_nsm = [] {
+        const char * e = getenv("GLIMMER_SM89_ATTN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const int nsm = dynamic_nsm && device_nsm > 0 ? device_nsm : 82;
+    const int blocks_1w = dynamic_nsm ? nsm : 80;
+    const int blocks_2w = dynamic_nsm ? 2*nsm : 160;
     if (!sm86_chunks || attn_w <= SO_W || attn_w == 8) {
         // two blocks fit on an SM, but more chunks also mean more partial sums to write and add up
         const int ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
-        const int blocks = ref_groups*n_batches >= 480 ? 160 : 80;
+        const int blocks = ref_groups*n_batches >= 6*blocks_1w ? blocks_2w : blocks_1w;
         return std::max(1, std::min(n_batches, blocks/ref_groups));
     }
-    // RTX 3090: W=16 uses one block per SM. Decode splits the KV batches into 20 chunks;
-    // W=8 keeps the upstream ref_groups rule above because Stage 1 showed 164-block chunking regresses W=8.
+    // W=16 uses one block per SM; scale decode/concurrency chunks with actual device SM count
+    // (82 SMs on RTX 3090 -> 20/164, 128 SMs on RTX 4090 -> 32/256).
     const int groups = 2*((n_rows + attn_w - 1)/attn_w); // blocks per chunk, gridDim.y * gridDim.z
     if (attn_w == 16) {
         if (n_rows >= 256) {
@@ -1748,20 +1755,20 @@ static int so_attn_chunks(const int n_rows, const int n_batches, const int attn_
             return 1;
         }
         if (n_rows <= 128) {
-            // decode and concurrency: 20 chunks, or more for the small row groups (at least 80 blocks)
-            return std::max(1, std::min(n_batches, std::max(20, 80/groups)));
+            const int min_chunks = dynamic_nsm ? std::max(20, nsm/4) : 20;
+            return std::max(1, std::min(n_batches, std::max(min_chunks, blocks_1w/groups)));
         }
-        return std::max(1, std::min(n_batches, (164 + groups - 1)/groups));
+        return std::max(1, std::min(n_batches, (2*nsm + groups - 1)/groups));
     }
-    const int target_blocks = 164;
+    const int target_blocks = 2*nsm;
     const int n_chunks = (target_blocks + groups - 1)/groups;
     return std::max(1, std::min(n_batches, n_chunks));
 }
 
 // Chunk count for the sparse per-row attention kernel: 32-cell halves are split so that the
-// grid (n_chunks * n_rows * 2 warps) fills the 82 SMs with near-equal blocks per SM.
+// grid (n_chunks * n_rows * 2 warps) fills all device SMs with near-equal blocks per SM.
 // GLIMMER_S1_CHUNKS fixes the chunk count and GLIMMER_S1_TARGET sets the target block count.
-static int so_s1_chunks(const int n_rows, const int n_batches) {
+static int so_s1_chunks(const int n_rows, const int n_batches, const int device_nsm = 82) {
     const int n_half = 2*n_batches;
     if (n_half <= 0) {
         return 1;
@@ -1773,10 +1780,16 @@ static int so_s1_chunks(const int n_rows, const int n_batches) {
     if (forced > 0) {
         return std::max(1, std::min(n_half, forced));
     }
-    static const int target = [] {
+    static const int target_env = [] {
         const char * e = getenv("GLIMMER_S1_TARGET");
-        return e && e[0] ? atoi(e) : 656;
+        return e && e[0] ? atoi(e) : 0;
     }();
+    static const bool dynamic_nsm = [] {
+        const char * e = getenv("GLIMMER_SM89_ATTN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const int nsm = dynamic_nsm && device_nsm > 0 ? device_nsm : 82;
+    const int target = target_env > 0 ? target_env : 8*nsm;
     const int groups = 2*n_rows;
     const int n_chunks = target / groups;
     return std::max(1, std::min(n_half, n_chunks));
