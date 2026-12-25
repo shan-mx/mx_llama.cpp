@@ -11,6 +11,7 @@
 #include "quantize.cuh"
 #include "quantize-unpack.cuh"
 #include "u4-kernels.cuh"
+#include "gsq-prefill.cuh"
 
 #include <type_traits>
 
@@ -2765,6 +2766,80 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_should_use_gsq_prefill(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+        return false;
+    }
+    if (gsq_pf_unit_size(src0->type) == 0) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src0->ne[0] % QK_K != 0 || src0->ne[0] < QK_K || src1->ne[1] < 128) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if ((src1->nb[1] % 16) != 0 || (dst->nb[1] % 16) != 0) {
+        return false;
+    }
+    const int x_align = (gsq_pf_unit_size(src0->type) % 4 == 0) ? 4 : 2;
+    return ggml_cuda_is_aligned(src0, x_align) && ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
+}
+
+void ggml_cuda_mul_mat_gsq_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    cudaStream_t stream = ctx.stream();
+
+    const int nu        = (int) (ne00 / QK_K);
+    const int ncol      = (int) ne11;
+    const int nsets     = (ncol + GSQ_PF_N_OUT - 1) / GSQ_PF_N_OUT;
+    const int ncg_total = nsets * (GSQ_PF_N_OUT / 8);
+
+    ggml_cuda_pool_alloc<u4_act_p2_q> act_q(ctx.pool(), (size_t) nu * ncg_total);
+    ggml_cuda_pool_alloc<u4_act_p2_s> act_s(ctx.pool(), (size_t) nu * ncg_total);
+
+    u4_quantize_p2<<<dim3(nu, ncg_total), dim3(32, 8), 0, stream>>>(
+        (const float *) src1->data, (int64_t) (nb11 / sizeof(float)), nullptr,
+        act_q.get(), act_s.get(), nu, ncg_total, ncol);
+
+    const char * x = (const char *) src0->data;
+    float * d = (float *) dst->data;
+    const int64_t stride_row_x   = (int64_t) nb01;
+    const int64_t stride_col_dst = (int64_t) (nb1 / sizeof(float));
+
+    switch (src0->type) {
+        case GGML_TYPE_IQ3_S:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ3_S>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ3_XXS>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_Q3_K:
+            launch_gsq_mul_mat_p2<GGML_TYPE_Q3_K>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ4_XS>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ2_S>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ2_XS>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            launch_gsq_mul_mat_p2<GGML_TYPE_IQ2_XXS>(x, act_q.get(), act_s.get(), d, nu, (int) ne01, ncol, stride_row_x, stride_col_dst, nsets, stream);
+            break;
+        default:
+            GGML_ABORT("unsupported type for gsq_prefill");
+    }
+}
+
 #else // !defined(GGML_USE_MUSA)
 
 bool ggml_cuda_mmq_few_groupable_pair(ggml_type a, ggml_type b) {
@@ -2791,6 +2866,16 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
     return false;
+}
+
+bool ggml_cuda_should_use_gsq_prefill(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    GGML_UNUSED_VARS(src0, src1, dst, cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_gsq_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, src0, src1, dst);
+    GGML_ABORT("gsq_prefill is not supported on MUSA");
 }
 
 #endif // !defined(GGML_USE_MUSA)

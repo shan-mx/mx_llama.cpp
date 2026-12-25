@@ -22,3 +22,7 @@ struct u4_max;
 
 // Partial LM-head matmul for IQ4_XS (DFlash-2 shortlist: computes only the units set in `units` bitmask + shortlist estimate + 64-row group maxima).
 void ggml_cuda_iq4_xs_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const u4_row * rows, const float * coef, u4_max * maxima);
+
+// High-throughput sm_89 INT8-MMA prefill path for GSQ-RCO quant types (IQ3_S, IQ3_XXS, Q3_K, IQ4_XS) at N >= 64.
+bool ggml_cuda_should_use_gsq_prefill(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+void ggml_cuda_mul_mat_gsq_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
