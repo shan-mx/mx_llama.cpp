@@ -3051,6 +3051,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->top_k_rows.free();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -4439,6 +4440,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_top_k_async") == 0) {
+        return (void *) ggml_backend_cuda_top_k_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_top_k_get_row") == 0) {
+        return (void *) ggml_backend_cuda_top_k_get_row;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

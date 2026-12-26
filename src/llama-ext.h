@@ -251,6 +251,16 @@ LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * mode
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)
 LLAMA_API std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name);
 
+// The largest logits of output i, in the order (logit descending, id ascending), computed on the device for small batches.
+// nullptr if they were not computed. llama_get_logits_ith still returns the whole row, copied from the device on demand.
+struct llama_top_k_row {
+    int32_t n; // -1: not available for this row
+    int32_t id   [128];
+    float   logit[128];
+};
+
+LLAMA_API const llama_top_k_row * llama_get_top_k_ith(struct llama_context * ctx, int32_t i);
+
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 

@@ -85,6 +85,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const llama_top_k_row * get_top_k_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -503,6 +504,18 @@ private:
     std::vector<sched_slot> sched_slots;
     size_t sched_slot_get(uint32_t key);
     void   sched_slot_swap(size_t i);
+
+    // Top-K of output rows computed on device; whole rows stay on device until requested (SMALLOPS_TOPK=0 disables)
+    struct topk_state {
+        static constexpr int64_t max_rows = 256;
+
+        bool                    active = false;
+        std::vector<bool>       fetched;
+        ggml_backend_t          backend = nullptr;
+        ggml_backend_buffer_ptr buf;
+    } topk;
+    bool topk_compute(ggml_backend_t backend, const ggml_tensor * t_logits, int64_t n_rows);
+    void topk_fetch(int64_t row); // -1: all rows
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

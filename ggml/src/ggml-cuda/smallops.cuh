@@ -14,3 +14,15 @@ int ggml_cuda_smallops_mode();
 int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 
 void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+#define SMALLOPS_TOP_K 128
+
+struct ggml_cuda_top_k_row { // same layout as llama_top_k_row
+    int32_t n; // valid entries or -1
+    int32_t id   [SMALLOPS_TOP_K];
+    float   logit[SMALLOPS_TOP_K];
+};
+
+// The rows stay readable with get_row until the backend computes the next graph.
+void ggml_backend_cuda_top_k_async  (ggml_backend_t backend, const ggml_tensor * logits, int64_t n_rows, void * host);
+void ggml_backend_cuda_top_k_get_row(ggml_backend_t backend, int64_t row, float * dst);

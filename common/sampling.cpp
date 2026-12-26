@@ -688,9 +688,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const int  top_k    = grammar_first || rb_state == REASONING_BUDGET_FORCING || llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
         llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx) ? 0 : gsmpl->fast_top_k();
     if (top_k > 0) {
-        const float * logits = llama_get_logits_ith(ctx, idx);
-        GGML_ASSERT(logits != nullptr);
-        gsmpl->set_logits_top_k(logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), top_k);
+        if (const llama_top_k_row * row = llama_get_top_k_ith(ctx, idx)) {
+            auto & cur = gsmpl->cur;
+            cur.resize(top_k);
+            for (int i = 0; i < top_k; ++i) {
+                cur[i] = { row->id[i], row->logit[i], 0.0f };
+            }
+            gsmpl->cur_p = { cur.data(), cur.size(), -1, true };
+        } else {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            gsmpl->set_logits_top_k(logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), top_k);
+        }
     } else {
         gsmpl->set_logits(ctx, idx);
     }
