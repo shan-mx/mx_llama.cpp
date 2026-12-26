@@ -16,6 +16,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "dflash2.cuh"
 #include "smallops.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2356,6 +2357,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (int n = ggml_cuda_try_fuse_smallops(*cuda_ctx, cgraph, i)) {
         return n;
     }
+    if (int n = ggml_cuda_dflash2_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -2972,6 +2976,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_gsq_repack_gather(cgraph, ggml_cuda_info().devices[cuda_ctx->device].cc);
+    ggml_cuda_dflash2_alloc_deps(cgraph, params);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);

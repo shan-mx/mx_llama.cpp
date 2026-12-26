@@ -417,6 +417,8 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_DFLASH2_CONV,
+        GGML_OP_DFLASH2_LATTICE,
         GGML_OP_TREE_MASK,
 
         GGML_OP_UNARY,
@@ -2542,6 +2544,46 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // DFlash2 dynamic convolution over the positions of each block (the first tap - 1 positions are padded with zeros)
+    //   x [n_embd, n_tokens], dyn [2*kernel*n_groups, n_tokens], base [n_embd, kernel, 2], res: same shape as x or NULL
+    //   result[i, t] = sum_tap x[i, t - tap]*(dyn[i/group + n_groups*(tap + kernel*side), t] + base[i, tap, side]) (+ res[i, t])
+    GGML_API struct ggml_tensor * ggml_dflash2_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dyn,
+            struct ggml_tensor  * base,
+            struct ggml_tensor  * res,
+            int                   block_size,
+            int                   side);
+
+    // DFlash2 selector: the top k candidates c of each position and the scores of all (predecessor, candidate) pairs
+    //   logits [n_vocab, n_tokens], gate [rank, n_tokens], prev/next [rank, n_vocab], tokens [n_tokens] (read for the anchors)
+    //   score[j, i, t] = logits[c_j, t] + sum_r next[r, c_j]*prev[r, p_i]*gate[r, t], p: the candidates of t - 1, at t = 1 the anchor
+    //   result [n_out, n_tokens], the row of t is [c, score, 0 ...], all zero at the anchors; cap > 0: cap*tanh(score/cap)
+    GGML_API struct ggml_tensor * ggml_dflash2_lattice(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * prev,
+            struct ggml_tensor  * next,
+            struct ggml_tensor  * tokens,
+            int                   block_size,
+            int                   k,
+            int                   n_out,
+            float                 cap);
+
+    // logits is a matmul of an IQ4_XS LM-head matrix with h. The lattice op computes it, for all rows only with the
+    // 256-column units in the bit mask, estimating the remaining units via PCA directions and completing shortlisted rows exactly.
+    struct ggml_dflash2_column {
+        float  mean;
+        int8_t dir[6];
+    };
+
+    GGML_API void ggml_dflash2_lattice_set_partial(
+            struct ggml_tensor               * a,
+            uint32_t                           units,
+            const struct ggml_dflash2_column * columns);
 
     // KQ mask of a batch of at most 64 tokens forming a tree (root first), expanded on device.
     // a [n_kv + 4*n_tokens] I32: cell positions (-1: hidden), then (pos, cell, anc_lo, anc_hi) per token.

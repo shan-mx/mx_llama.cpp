@@ -2494,6 +2494,37 @@ bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggm
     return ggml_cuda_should_use_gsq_repack(src0, src1, dst, cc) || gsq_q8_0_p2_supported(src0, src1, dst, cc);
 }
 
+void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, const int cc) {
+    if (!gsq_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+        return;
+    }
+    const auto is_gatherable = [&](const ggml_tensor * t) {
+        return t->op == GGML_OP_MUL_MAT && !ggml_is_empty(t) &&
+            ggml_get_src_scale(t, 0) == nullptr && ggml_get_op_params_i32(t, 1) == GGML_HINT_NONE &&
+            ggml_get_op_params_i32(t, 2) == 0 &&
+            ggml_cuda_gsq_repack_prequant_supported(t->src[0], t->src[1], t, cc);
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * mm = cgraph->nodes[i];
+        if (!is_gatherable(mm)) {
+            continue;
+        }
+        const ggml_tensor * x = mm->src[1];
+        for (int j = i + 1, n = 1; j < std::min(cgraph->n_nodes, i + 64) && n < 8; ++j) {
+            const ggml_tensor * node = cgraph->nodes[j];
+            if (node->view_src != nullptr && (node->view_src == x || node->view_src == x->view_src) &&
+                    node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+                break; // written in place
+            }
+            if (is_gatherable(node) && node->src[1] == x) {
+                std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
+                i++;
+                n++;
+            }
+        }
+    }
+}
+
 void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
     if (!gsq_repack_enabled()) {
         return;
@@ -2662,6 +2693,7 @@ bool ggml_cuda_gsq_repack_is_active(const ggml_tensor * src0, int cc) { GGML_UNU
 bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
 bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
 void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) { GGML_UNUSED_VARS(ctx, cgraph); }
+void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, int cc) { GGML_UNUSED_VARS(cgraph, cc); }
 void ggml_cuda_gsq_repack_evict_range(int device, void * ptr, size_t size) { GGML_UNUSED_VARS(device, ptr, size); }
 void ggml_cuda_mul_mat_gsq_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) { GGML_UNUSED_VARS(ctx, src0, src1, dst); GGML_ABORT("gsq_repack not supported on MUSA"); }
 void ggml_cuda_mul_mat_gsq_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) { GGML_UNUSED_VARS(ctx, nodes, n); GGML_ABORT("gsq_repack not supported on MUSA"); }

@@ -300,4 +300,6 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    std::shared_ptr<struct dflash2_shortlist> dflash2_rows; // see dflash2.cu
 };

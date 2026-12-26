@@ -9,6 +9,7 @@
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
+#include "ggml-cuda/dflash2.cuh"
 #include "ggml-cuda/smallops.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -2354,6 +2355,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SLEEP:
             ggml_cuda_op_sleep(ctx, dst);
             break;
+        case GGML_OP_DFLASH2_CONV:
+            ggml_cuda_op_dflash2_conv(ctx, dst);
+            break;
+        case GGML_OP_DFLASH2_LATTICE:
+            ggml_cuda_op_dflash2_lattice(ctx, dst);
+            break;
         case GGML_OP_TREE_MASK:
             ggml_cuda_op_tree_mask(ctx, dst);
             break;
@@ -4243,8 +4250,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_SOLVE_TRI:
+        case GGML_OP_DFLASH2_CONV:
         case GGML_OP_TREE_MASK:
             return true;
+        case GGML_OP_DFLASH2_LATTICE:
+            return ggml_cuda_op_dflash2_lattice_supported(op);
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:

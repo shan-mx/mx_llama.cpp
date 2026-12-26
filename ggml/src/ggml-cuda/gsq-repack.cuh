@@ -15,6 +15,7 @@ bool ggml_cuda_gsq_repack_is_active(const ggml_tensor * src0, int cc);
 bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, int cc);
 void ggml_cuda_gsq_repack_evict_range(int device, void * ptr, size_t size);
 
 int  ggml_cuda_gsq_repack_p2_ncg_total(int ncol);

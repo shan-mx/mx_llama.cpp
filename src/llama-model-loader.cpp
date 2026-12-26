@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1217,6 +1219,41 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// GLIMMER_DFLASH_CONV_Q: load-time quantization of BF16 DFlash-2 conv_proj weights to Q8_0 (default on; "0"/"bf16"/"off" disables).
+static bool dflash_conv_q8_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GLIMMER_DFLASH_CONV_Q");
+        if (!env || !env[0] || strcmp(env, "1") == 0 || strcmp(env, "q8_0") == 0 || strcmp(env, "q8") == 0) {
+            return true;
+        }
+        return false;
+    }();
+    return enabled;
+}
+
+static void q8_0_from_bf16(const uint16_t * src, int64_t n_blocks32, uint8_t * dst) {
+    for (int64_t b = 0; b < n_blocks32; ++b) {
+        const uint16_t * s = src + b * 32;
+        float vals[32];
+        float amax = 0.0f;
+        for (int k = 0; k < 32; ++k) {
+            uint32_t u = (uint32_t) s[k] << 16;
+            memcpy(&vals[k], &u, sizeof(float));
+            amax = std::max(amax, std::fabs(vals[k]));
+        }
+        const float d  = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+        uint8_t * out = dst + b * 34;
+        memcpy(out, &d16, sizeof(d16));
+        int8_t * qs = (int8_t *) (out + 2);
+        for (int k = 0; k < 32; ++k) {
+            const int q = (int) lrintf(vals[k] * id);
+            qs[k] = (int8_t) std::clamp(q, -127, 127);
+        }
+    }
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1451,6 +1488,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             matmul_weight_bufts[tn.str()] = buft;
         }
 
+        // Load-time quantization of BF16 DFlash-2 conv_proj matrices (221.5 MB -> 117.7 MB Q8_0)
+        buft_dev = ggml_backend_buft_get_device(buft);
+        if (dflash_conv_q8_enabled() && t_meta->type == GGML_TYPE_BF16 && op == GGML_OP_MUL_MAT && !no_alloc && !files.empty() && !scale_meta &&
+                strstr(t_meta->name, "conv_proj.weight") != nullptr && t_meta->ne[0] % 256 == 0 && t_meta->ne[1] % 16 == 0 &&
+                buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev)) {
+            ggml_tensor t_conv = *t_meta;
+            t_conv.type  = GGML_TYPE_Q8_0;
+            t_conv.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+            t_conv.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_conv.ne[0]);
+            t_conv.nb[2] = t_conv.nb[3] = t_conv.nb[1]*t_conv.ne[1];
+            if (weight_buft_supported(hparams, &t_conv, nullptr, op, buft, buft_dev)) {
+                *t_meta = t_conv;
+            }
+        }
+
         return buft;
     };
 
@@ -1548,6 +1600,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
+        size_data -= ggml_nbytes(cur) - ggml_nbytes(&t_meta);
         n_created++;
     }
 
@@ -1903,9 +1956,18 @@ bool llama_model_loader::load_all_data(
             }
 
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                validation_result.emplace_back(std::async(std::launch::async, [cur, data, file = weight->tensor] {
+                    return std::make_pair(cur, ggml_validate_row_data(file->type, data, ggml_nbytes(file)));
                 }));
+            }
+
+            if (weight->tensor->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_Q8_0) {
+                const int64_t n_blocks32 = ggml_nelements(cur)/32;
+                std::vector<uint8_t> tmp(n_size);
+                q8_0_from_bf16((const uint16_t *) data, n_blocks32, tmp.data());
+                ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
+                size_done += n_size;
+                continue;
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
@@ -1935,6 +1997,31 @@ bool llama_model_loader::load_all_data(
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
                     }));
                 }
+            } else if (weight->tensor->type == GGML_TYPE_BF16 && cur->type == GGML_TYPE_Q8_0) {
+                const size_t src_bytes   = ggml_nbytes(weight->tensor);
+                const size_t align       = file->read_alignment();
+                const size_t aligned_off = weight->offs & ~(align - 1);
+                const size_t pad         = weight->offs - aligned_off;
+                const size_t read_size   = (pad + src_bytes + align - 1) & ~(align - 1);
+                const size_t buf_size    = read_size + align - 1;
+
+                const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
+                if (!read_buf || read_buf_size < buf_size) {
+                    read_buf.reset();
+                    read_buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), buf_size));
+                    if (!read_buf) {
+                        throw std::runtime_error(format("failed to allocate a %zu-byte conv_proj staging buffer", buf_size));
+                    }
+                }
+                uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
+                file->seek(aligned_off, SEEK_SET);
+                file->read_raw_unsafe(read_dst, read_size);
+                const uint16_t * src_bf16 = (const uint16_t *) (read_dst + pad);
+
+                const int64_t n_blocks32 = ggml_nelements(cur)/32;
+                std::vector<uint8_t> tmp(n_size);
+                q8_0_from_bf16(src_bf16, n_blocks32, tmp.data());
+                ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
             } else {
                 // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
                 if (upload_backend) {

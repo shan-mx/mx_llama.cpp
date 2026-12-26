@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "mmq-few.cuh"
+#include "dflash2.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
@@ -1758,7 +1759,213 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+// Partial IQ4_XS LM-head matmul for DFlash-2 shortlist: 4 warps x 16 rows = 64 rows per block (= DFLASH2_GROUP_P).
+struct mmq_few_part_units {
+    int     n_units;
+    uint8_t u[32];
+};
+
+template <int ncg>
+__launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 2)
+static __global__ void mul_mat_q_few_iq4_xs_part(
+        const char * x, const int4 * y_ptr, float * dst,
+        const d2_row * rows, const float * coef, d2_max * maxima,
+        const mmq_few_part_units pu, const int nrows_x, const int ncols_dst, const int ncg_total, const int64_t stride_row_x) {
+#if defined(CP_ASYNC_AVAILABLE)
+    constexpr int nwarps       = MMQ_FEW_NWARPS;
+    constexpr int warp_size    = WARP_SIZE;
+    constexpr int unit_size    = mmq_few_unit_size(GGML_TYPE_IQ4_XS);
+    constexpr int nrows        = MMQ_FEW_NROWS;
+    constexpr int nstages      = 2;
+    constexpr int nchunks      = mmq_few_nchunks(GGML_TYPE_IQ4_XS, 1);
+    constexpr int sram_stride  = mmq_few_sram_stride(GGML_TYPE_IQ4_XS, 1);
+    constexpr int nbytes_stage = nrows * sram_stride;
+    constexpr int ncopies      = nrows * nchunks;
+
+    extern __shared__ char data_part[];
+    char * ring = data_part + threadIdx.y * nstages * nbytes_stage;
+
+    const int row0 = (blockIdx.x * nwarps + threadIdx.y) * nrows;
+    const int cg0  = blockIdx.y * ncg;
+    const int g    = threadIdx.x / 4;
+    const int t    = threadIdx.x % 4;
+
+    auto load_stage = [&](const int stage, const int iu) {
+        const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage * nbytes_stage);
+#pragma unroll
+        for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
+            const int c  = c0 + threadIdx.x;
+            const int i  = c / nchunks;
+            const int ic = c % nchunks;
+            if (ncopies % warp_size == 0 || c < ncopies) {
+                const int row = min(row0 + i, nrows_x - 1);
+                const char * src = x + int64_t(row) * stride_row_x + int64_t(iu) * unit_size;
+                const int off = (uintptr_t) src % 16;
+                if (16 * ic < off + unit_size) {
+                    cp_async_cg_16<0>(dst_stage + i * sram_stride + 16 * ic, src - off + 16 * ic);
+                }
+            }
+        }
+    };
+
+    int off_row[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = min(row0 + g + 8 * r, nrows_x - 1);
+        off_row[r] = (uintptr_t) (x + int64_t(row) * stride_row_x) % 16;
+    }
+
+    if (pu.n_units > 0) {
+        load_stage(0, pu.u[0]);
+    }
+    cp_async_commit_group();
+
+    float sum[ncg][4] = {{0.0f}};
+    for (int idx = 0; idx < pu.n_units; ++idx) {
+        if (idx + 1 < pu.n_units) {
+            load_stage((idx + 1) & 1, pu.u[idx + 1]);
+        }
+        cp_async_commit_group();
+        cp_async_wait_group<1>();
+        ggml_cuda_syncwarp();
+
+        const int iu = pu.u[idx];
+        const char * xs = ring + (idx & 1) * nbytes_stage;
+        const int off_stage = (iu * unit_size) % 16;
+        const char * const xr[2] = {
+            xs + (g + 0) * sram_stride + (off_row[0] + off_stage) % 16,
+            xs + (g + 8) * sram_stride + (off_row[1] + off_stage) % 16,
+        };
+        mmq_few_y_frag yf[ncg];
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            mmq_few_load_y(yf[c], y_ptr + (int64_t(iu) * ncg_total + cg0 + c) * MMQ_FEW_Q8_1_INT4);
+        }
+        mmq_few_vec_dot_iq4_xs<ncg>(xr, yf, sum);
+        ggml_cuda_syncwarp();
+    }
+    cp_async_wait_all();
+
+    const int i0 = row0 + g;
+    const int i1 = row0 + g + 8;
+    const d2_row r0 = rows[min(i0, nrows_x - 1)];
+    const d2_row r1 = rows[min(i1, nrows_x - 1)];
+
+    d2_max wmax[ncg][2];
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int col = (cg0 + c) * MMQ_FEW_NCOLS + 2 * t + p;
+            float cf[6] = {};
+            if (col < ncols_dst) {
+                *(float4 *) cf       = *(const float4 *) (coef + col * 8);
+                *(float2 *) (cf + 4) = *(const float2 *) (coef + col * 8 + 4);
+            }
+            const float v0 = sum[c][0 + p] + d2_estimate(r0, cf);
+            const float v1 = sum[c][2 + p] + d2_estimate(r1, cf);
+            if (col < ncols_dst) {
+                if (i0 < nrows_x) { dst[int64_t(col) * nrows_x + i0] = v0; }
+                if (i1 < nrows_x) { dst[int64_t(col) * nrows_x + i1] = v1; }
+            }
+            d2_max m = { -INFINITY, 0x7fffffff };
+            if (i0 < nrows_x) { d2_max x0 = { v0, i0 }; if (d2_greater(x0, m)) m = x0; }
+            if (i1 < nrows_x) { d2_max x1 = { v1, i1 }; if (d2_greater(x1, m)) m = x1; }
+#pragma unroll
+            for (int o = 4; o < 32; o *= 2) {
+                const d2_max xm = { __shfl_xor_sync(0xFFFFFFFF, m.v, o), __shfl_xor_sync(0xFFFFFFFF, m.id, o) };
+                if (d2_greater(xm, m)) { m = xm; }
+            }
+            wmax[c][p] = m;
+        }
+    }
+
+    __syncthreads();
+    d2_max * s_max = (d2_max *) data_part;
+    if (g == 0) {
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            s_max[threadIdx.y * (ncg * 8) + c * 8 + 2 * t + 0] = wmax[c][0];
+            s_max[threadIdx.y * (ncg * 8) + c * 8 + 2 * t + 1] = wmax[c][1];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y == 0 && g == 0) {
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int col = (cg0 + c) * MMQ_FEW_NCOLS + 2 * t + p;
+                if (col < ncols_dst) {
+                    const int slot = c * 8 + 2 * t + p;
+                    d2_max best = s_max[slot];
+#pragma unroll
+                    for (int w = 1; w < nwarps; ++w) {
+                        const d2_max cand = s_max[w * (ncg * 8) + slot];
+                        if (d2_greater(cand, best)) { best = cand; }
+                    }
+                    maxima[int64_t(col) * gridDim.x + blockIdx.x] = best;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y_ptr, dst, rows, coef, maxima, pu, nrows_x, ncols_dst, ncg_total, stride_row_x);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_iq4_xs_mul_mat_part(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const uint32_t units, const d2_row * rows, const float * coef, d2_max * maxima) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_IQ4_XS && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] <= 64);
+
+    cudaStream_t stream = ctx.stream();
+    const int nunits    = (int) (src0->ne[0] / QK_K);
+    const int ncols     = (int) src1->ne[1];
+    const int nrows_x   = (int) src0->ne[1];
+    const int ncg_total = mmq_few_ncg(ncols);
+
+    mmq_few_part_units pu = {};
+    for (int u = 0; u < nunits; ++u) {
+        if ((units >> u) & 1u) {
+            pu.u[pu.n_units++] = (uint8_t) u;
+        }
+    }
+
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(nunits) * ncg_total * MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), MMQ_Q8_1_DS_LAYOUT_D4, false,
+        src1->ne[0], src1->nb[1]/src1->nb[0], src1->nb[2]/src1->nb[0], src1->nb[3]/src1->nb[0],
+        ncols, 1, 1, stream);
+
+    const int n_groups      = (nrows_x + 63) / 64;
+    const int nbytes_shared = MMQ_FEW_NWARPS * 2 * MMQ_FEW_NROWS * mmq_few_sram_stride(GGML_TYPE_IQ4_XS, 1);
+    const dim3 block(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+
+    if (ncg_total == 1) {
+        mul_mat_q_few_iq4_xs_part<1><<<dim3(n_groups, 1, 1), block, nbytes_shared, stream>>>(
+            (const char *) src0->data, src1_q.get(), (float *) dst->data, rows, coef, maxima, pu, nrows_x, ncols, ncg_total, (int64_t) src0->nb[1]);
+    } else if (ncg_total == 2) {
+        mul_mat_q_few_iq4_xs_part<2><<<dim3(n_groups, 1, 1), block, nbytes_shared, stream>>>(
+            (const char *) src0->data, src1_q.get(), (float *) dst->data, rows, coef, maxima, pu, nrows_x, ncols, ncg_total, (int64_t) src0->nb[1]);
+    } else if (ncg_total == 3) {
+        mul_mat_q_few_iq4_xs_part<3><<<dim3(n_groups, 1, 1), block, nbytes_shared, stream>>>(
+            (const char *) src0->data, src1_q.get(), (float *) dst->data, rows, coef, maxima, pu, nrows_x, ncols, ncg_total, (int64_t) src0->nb[1]);
+    } else {
+        const int n_slices = (ncg_total + 3) / 4;
+        mul_mat_q_few_iq4_xs_part<4><<<dim3(n_groups, n_slices, 1), block, nbytes_shared, stream>>>(
+            (const char *) src0->data, src1_q.get(), (float *) dst->data, rows, coef, maxima, pu, nrows_x, ncols, ncg_total, (int64_t) src0->nb[1]);
+    }
+}
+
 #else // !defined(GGML_USE_MUSA)
+
+void ggml_cuda_iq4_xs_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const d2_row * rows, const float * coef, d2_max * maxima) {
+    GGML_UNUSED_VARS(ctx, dst, units, rows, coef, maxima);
+    GGML_ABORT("few-row MMQ is not supported on MUSA");
+}
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
