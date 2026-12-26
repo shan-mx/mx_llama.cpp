@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "fusion.cuh"
 #include "graph.cuh"
+#include "internal-ops.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
@@ -2184,6 +2185,171 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// Fuse repacked GSQ-RCO MUL_MAT + Rank-1 LoRA epilogue,
+// OR sibling group of repacked GSQ-RCO MUL_MATs sharing the same src1 (single u4_quantize_p2 pass).
+static int ggml_cuda_try_fuse_gsq_repack(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!cuda_ctx->stream_context().concurrent_events.empty() || !ampere_mma_available(cc)) {
+        return 0;
+    }
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || ggml_is_empty(mm) || ggml_get_src_scale(mm, 0) != nullptr ||
+            ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(mm, 2) != 0) {
+        return 0;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    if (!ggml_cuda_gsq_repack_prequant_supported(w, x, mm, cc)) {
+        return 0;
+    }
+
+    // Pattern 1: MUL_MAT(w, x) + Rank-1 LoRA epilogue (0 extra launches, 0 extra reads/writes!)
+    if (ggml_cuda_should_use_gsq_repack(w, x, mm, cc) && i + 4 < cgraph->n_nodes && x->ne[2] == 1 && x->ne[3] == 1) {
+        const ggml_op ops_lora[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
+        const int out_lora = i + 4;
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, ops_lora, &out_lora, 1)) {
+            ggml_tensor * ax    = cgraph->nodes[i + 1];
+            ggml_tensor * bax   = cgraph->nodes[i + 2];
+            ggml_tensor * scale = cgraph->nodes[i + 3];
+            ggml_tensor * add   = cgraph->nodes[i + 4];
+            if (!ggml_cuda_internal_async_reads(*cuda_ctx, ax) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, bax) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, scale) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, add)) {
+                const ggml_tensor * a = ax->src[0];
+                const ggml_tensor * b = bax->src[0];
+                if (((add->src[0] == mm && add->src[1] == scale) || (add->src[1] == mm && add->src[0] == scale)) &&
+                        scale->src[0] == bax && bax->src[1] == ax && ax->src[1] == x &&
+                        ggml_get_op_params_f32(scale, 1) == 0.0f &&
+                        ggml_are_same_shape(add, mm) && ggml_is_contiguous(add) && add->type == GGML_TYPE_F32 &&
+                        a->type == GGML_TYPE_F32 && a->ne[1] == 1 && ggml_is_contiguous(a) &&
+                        b->type == GGML_TYPE_F32 && b->ne[0] == 1 && ggml_is_contiguous(b) &&
+                        ggml_cuda_is_aligned(add, 16) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &out_lora, 1, x, /*check_inputs =*/ true)) {
+                    ggml_cuda_mul_mat_gsq_repack_lora_r1(
+                        *cuda_ctx, w, x, add, (const float *) a->data, (const float *) b->data,
+                        ggml_get_op_params_f32(scale, 0));
+                    return 4;
+                }
+            }
+        }
+    }
+
+    // Pattern 2: Sibling group of repacked GSQ-RCO MUL_MATs sharing src1 (single u4_quantize_p2 pass!)
+    constexpr int MAX_RP_GROUP = 8;
+    ggml_tensor * mats[MAX_RP_GROUP];
+    int           mat_idx[MAX_RP_GROUP];
+    int           n_mats = 1;
+    mats[0]    = mm;
+    mat_idx[0] = i;
+    int last_j = i;
+
+    for (int j = i + 1; j < cgraph->n_nodes && j < i + 20 && n_mats < MAX_RP_GROUP; ++j) {
+        ggml_tensor * nj = cgraph->nodes[j];
+        if (ggml_cuda_internal_async_reads(*cuda_ctx, nj)) {
+            break;
+        }
+        if (ggml_cuda_is_view_or_noop(nj)) {
+            continue;
+        }
+        if ((nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (nj->op != GGML_OP_MUL_MAT || nj->src[1] != x || ggml_is_empty(nj) ||
+                ggml_get_src_scale(nj, 0) != nullptr || ggml_get_op_params_i32(nj, 1) != GGML_HINT_NONE ||
+                ggml_get_op_params_i32(nj, 2) != 0 || nj->data == x->data ||
+                !ggml_cuda_gsq_repack_prequant_supported(nj->src[0], x, nj, cc)) {
+            break;
+        }
+        mats[n_mats]    = nj;
+        mat_idx[n_mats] = j;
+        ++n_mats;
+        last_j = j;
+    }
+    if (n_mats < 2) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, last_j - i + 1, mat_idx, n_mats, x, /*check_inputs =*/ true)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_gsq_repack_group(*cuda_ctx, mats, n_mats);
+    return last_j - i;
+}
+
+// Fuse GLU(SWIGLU)(gate, up) -> MUL_MAT(ffn_down, glu) [+ Rank-1 LoRA epilogue]
+// into a single gsq_swiglu_quantize_p2 + repacked ffn_down pass (ZERO FP32 ffn_swiglu write/read!).
+static int ggml_cuda_try_fuse_swiglu_gsq_repack(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!cuda_ctx->stream_context().concurrent_events.empty() || !ampere_mma_available(cc)) {
+        return 0;
+    }
+    ggml_tensor * glu = cgraph->nodes[i];
+    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            glu->src[1] == nullptr || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
+            glu->ne[2] != 1 || glu->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) ||
+            !ggml_are_same_shape(gate, up) || !ggml_cuda_is_aligned(gate, 16) || !ggml_cuda_is_aligned(up, 16)) {
+        return 0;
+    }
+
+    // Pattern A: GLU -> MUL_MAT(w, glu) -> MUL_MAT(a, glu) -> MUL_MAT(b, ax) -> SCALE -> ADD
+    if (i + 5 < cgraph->n_nodes) {
+        const ggml_op ops[] = { GGML_OP_GLU, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
+        const int out_idx = i + 5;
+        if (ggml_can_fuse_subgraph(cgraph, i, 6, ops, &out_idx, 1)) {
+            ggml_tensor * mm    = cgraph->nodes[i + 1];
+            ggml_tensor * ax    = cgraph->nodes[i + 2];
+            ggml_tensor * bax   = cgraph->nodes[i + 3];
+            ggml_tensor * scale = cgraph->nodes[i + 4];
+            ggml_tensor * add   = cgraph->nodes[i + 5];
+            if (!ggml_cuda_internal_async_reads(*cuda_ctx, mm) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, ax) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, bax) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, scale) &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, add) &&
+                    mm->src[1] == glu && ax->src[1] == glu && bax->src[1] == ax && scale->src[0] == bax &&
+                    ((add->src[0] == mm && add->src[1] == scale) || (add->src[1] == mm && add->src[0] == scale)) &&
+                    ggml_get_src_scale(mm, 0) == nullptr && ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE &&
+                    ggml_get_op_params_i32(mm, 2) == 0 && ggml_get_op_params_f32(scale, 1) == 0.0f &&
+                    ggml_are_same_shape(add, mm) && ggml_is_contiguous(add) && add->type == GGML_TYPE_F32 &&
+                    ax->src[0]->type == GGML_TYPE_F32 && ax->src[0]->ne[1] == 1 && ggml_is_contiguous(ax->src[0]) &&
+                    bax->src[0]->type == GGML_TYPE_F32 && bax->src[0]->ne[0] == 1 && ggml_is_contiguous(bax->src[0]) &&
+                    ggml_cuda_should_use_gsq_repack(mm->src[0], glu, add, cc) &&
+                    !ggml_cuda_tensors_overlap(add, gate) && !ggml_cuda_tensors_overlap(add, up)) {
+                ggml_cuda_swiglu_gsq_repack(*cuda_ctx, gate, up, mm->src[0], add,
+                    (const float *) ax->src[0]->data, (const float *) bax->src[0]->data,
+                    ggml_get_op_params_f32(scale, 0));
+                return 5;
+            }
+        }
+    }
+
+    // Pattern B: GLU -> MUL_MAT(w, glu) (no LoRA)
+    if (i + 1 < cgraph->n_nodes) {
+        const ggml_op ops[] = { GGML_OP_GLU, GGML_OP_MUL_MAT };
+        const int out_idx = i + 1;
+        if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out_idx, 1)) {
+            ggml_tensor * mm = cgraph->nodes[i + 1];
+            if (!ggml_cuda_internal_async_reads(*cuda_ctx, mm) &&
+                    mm->src[1] == glu && mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) &&
+                    ggml_get_src_scale(mm, 0) == nullptr && ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE &&
+                    ggml_get_op_params_i32(mm, 2) == 0 &&
+                    ggml_cuda_should_use_gsq_repack(mm->src[0], glu, mm, cc) &&
+                    !ggml_cuda_tensors_overlap(mm, gate) && !ggml_cuda_tensors_overlap(mm, up)) {
+                ggml_cuda_swiglu_gsq_repack(*cuda_ctx, gate, up, mm->src[0], mm);
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2191,6 +2357,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_GLU) {
+        if (int n = ggml_cuda_try_fuse_swiglu_gsq_repack(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_gsq_repack(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
