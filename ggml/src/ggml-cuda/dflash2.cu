@@ -1,6 +1,7 @@
 #include "common-launch.cuh"
 #include "dflash2.cuh"
 #include "soa-repack.cuh"
+#include "mm.cuh"
 #include "mmq-few.cuh"
 
 #include <algorithm>
@@ -259,24 +260,19 @@ struct dflash2_shortlist {
     }
 };
 
-// One-time startup mat-vec for IQ4_XS shortlist projection (1 warp per row; supports both raw and Lane-SOA repacked IQ4_XS).
-static __global__ void dflash2_iq4_xs_mul_vec_kernel(
-        const char * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
-        const int64_t nu, const int64_t n_rows, const bool repacked) {
-    const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= n_rows) {
-        return;
-    }
-    const int lane = threadIdx.x;
-    const int il   = lane / 8; // 0..3
-    const int ib   = lane % 8; // 0..7
+// Shared per-unit dot helper for IQ4_XS or Q4_K (raw or Lane-SOA repacked), 1 warp per row.
+template <ggml_type type>
+static __device__ __forceinline__ float dflash2_lmhead_dot_unit(
+        const char * __restrict__ w, const int64_t row, const int64_t u, const int64_t nu,
+        const float4 & x0, const float4 & x1, const int lane, const bool repacked) {
+    const int il       = lane / 8; // 0..3
+    const int ib       = lane % 8; // 0..7
     const int tile_row = (int) (row >> 4);
     const int r        = (int) (row & 15);
     const int g        = r & 7;
     const int hi_half  = r >> 3;
 
-    float sum = 0.0f;
-    for (int64_t u = 0; u < nu; ++u) {
+    if constexpr (type == GGML_TYPE_IQ4_XS) {
         float d;
         uint8_t q4[4];
         if (repacked) {
@@ -298,14 +294,76 @@ static __global__ void dflash2_iq4_xs_mul_vec_kernel(
             const uint8_t * qp = bx->qs + 16*ib + 4*il;
             q4[0] = qp[0]; q4[1] = qp[1]; q4[2] = qp[2]; q4[3] = qp[3];
         }
-        const float4 x0 = *(const float4 *) (x + u*256 + 32*ib + 4*il);
-        const float4 x1 = *(const float4 *) (x + u*256 + 32*ib + 4*il + 16);
-        float s =
+        const float s =
             float(kvalues_iq4nl[q4[0] & 0x0F]) * x0.x + float(kvalues_iq4nl[q4[1] & 0x0F]) * x0.y +
             float(kvalues_iq4nl[q4[2] & 0x0F]) * x0.z + float(kvalues_iq4nl[q4[3] & 0x0F]) * x0.w +
             float(kvalues_iq4nl[q4[0] >>   4]) * x1.x + float(kvalues_iq4nl[q4[1] >>   4]) * x1.y +
             float(kvalues_iq4nl[q4[2] >>   4]) * x1.z + float(kvalues_iq4nl[q4[3] >>   4]) * x1.w;
-        sum += d * s;
+        return d * s;
+    } else {
+        static_assert(type == GGML_TYPE_Q4_K, "unsupported partial LM-head quant type");
+        const int j      = ib >> 1; // 0..3
+        const int hi_nib = ib & 1;  // 0..1
+        uint32_t q_lo4, q_hi4, u0, u1, u2, dm_u;
+        if (repacked) {
+            const char * tp = w + ((int64_t) tile_row * nu + u) * 2304;
+            const uint32_t * qp = (const uint32_t *) (tp + hi_half * 1024 + (j >> 1) * 512 + (g * 4 + il) * 16) + 2 * (j & 1);
+            q_lo4 = qp[0];
+            q_hi4 = qp[1];
+            const uint2 * hp = (const uint2 *) (tp + 2048) + g * 4;
+            u0   = hi_half ? hp[0].y : hp[0].x;
+            u1   = hi_half ? hp[1].y : hp[1].x;
+            u2   = hi_half ? hp[2].y : hp[2].x;
+            dm_u = hi_half ? hp[3].y : hp[3].x;
+        } else {
+            const block_q4_K * bx = (const block_q4_K *) w + row * nu + u;
+            q_lo4 = *(const uint32_t *) (bx->qs + 32 * j +  0 + 4 * il);
+            q_hi4 = *(const uint32_t *) (bx->qs + 32 * j + 16 + 4 * il);
+            u0    = *(const uint32_t *) (bx->scales + 0);
+            u1    = *(const uint32_t *) (bx->scales + 4);
+            u2    = *(const uint32_t *) (bx->scales + 8);
+            dm_u  = *(const uint32_t *) &bx->dm;
+        }
+        uint32_t sc, mn;
+        if (ib < 4) {
+            sc = (u0 >> (8 * ib)) & 63u;
+            mn = (u1 >> (8 * ib)) & 63u;
+        } else {
+            const int k = ib - 4;
+            sc = ((u2 >> (8 * k)) & 0x0Fu) | (((u0 >> (8 * k + 6)) & 0x03u) << 4);
+            mn = ((u2 >> (8 * k + 4)) & 0x0Fu) | (((u1 >> (8 * k + 6)) & 0x03u) << 4);
+        }
+        const float2 dm  = __half22float2(*(const half2 *) &dm_u);
+        const uint32_t v0 = (q_lo4 >> (4 * hi_nib)) & 0x0F0F0F0Fu;
+        const uint32_t v1 = (q_hi4 >> (4 * hi_nib)) & 0x0F0F0F0Fu;
+        const float qx =
+            float((v0 >>  0) & 0xFFu) * x0.x + float((v0 >>  8) & 0xFFu) * x0.y +
+            float((v0 >> 16) & 0xFFu) * x0.z + float((v0 >> 24) & 0xFFu) * x0.w +
+            float((v1 >>  0) & 0xFFu) * x1.x + float((v1 >>  8) & 0xFFu) * x1.y +
+            float((v1 >> 16) & 0xFFu) * x1.z + float((v1 >> 24) & 0xFFu) * x1.w;
+        const float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+        return dm.x * float(sc) * qx - dm.y * float(mn) * sx;
+    }
+}
+
+// One-time startup mat-vec for IQ4_XS / Q4_K shortlist projection (1 warp per row; supports both raw and Lane-SOA repacked).
+template <ggml_type type>
+static __global__ void dflash2_lmhead_mul_vec_kernel(
+        const char * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        const int64_t nu, const int64_t n_rows, const bool repacked) {
+    const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_rows) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int il   = lane / 8; // 0..3
+    const int ib   = lane % 8; // 0..7
+
+    float sum = 0.0f;
+    for (int64_t u = 0; u < nu; ++u) {
+        const float4 x0 = *(const float4 *) (x + u*256 + 32*ib + 4*il);
+        const float4 x1 = *(const float4 *) (x + u*256 + 32*ib + 4*il + 16);
+        sum += dflash2_lmhead_dot_unit<type>(w, row, u, nu, x0, x1, lane, repacked);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -316,17 +374,22 @@ static __global__ void dflash2_iq4_xs_mul_vec_kernel(
     }
 }
 
-static void dflash2_iq4_xs_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y, const bool repacked) {
+static void dflash2_lmhead_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y, const bool repacked) {
     const int64_t nu     = w->ne[0] / 256;
     const int64_t n_rows = w->ne[1];
     constexpr int warps  = 8;
-    dflash2_iq4_xs_mul_vec_kernel<<<(n_rows + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
-        (const char *) w->data, x, y, nu, n_rows, repacked);
+    if (w->type == GGML_TYPE_IQ4_XS) {
+        dflash2_lmhead_mul_vec_kernel<GGML_TYPE_IQ4_XS><<<(n_rows + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
+            (const char *) w->data, x, y, nu, n_rows, repacked);
+    } else {
+        dflash2_lmhead_mul_vec_kernel<GGML_TYPE_Q4_K><<<(n_rows + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
+            (const char *) w->data, x, y, nu, n_rows, repacked);
+    }
 }
 
-// Product of IQ4_XS LM-head with PCA mean and 6 directions; runs once on its own stream so it stays capture-safe.
+// Product of IQ4_XS / Q4_K LM-head with PCA mean and 6 directions; runs once on its own stream so it stays capture-safe.
 static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tensor * w, const std::vector<int> & rest, const ggml_dflash2_column * columns, const bool repacked) {
-    GGML_ASSERT(w->type == GGML_TYPE_IQ4_XS);
+    GGML_ASSERT(w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_Q4_K);
     const int64_t n = w->ne[0], n_rows = w->ne[1];
     auto res = std::make_shared<dflash2_shortlist>();
     res->w = w->data;
@@ -347,7 +410,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
             norm += v*v;
         }
         CUDA_CHECK(cudaMemcpyAsync(x_dev, x.data(), n*sizeof(float), cudaMemcpyHostToDevice, stream));
-        dflash2_iq4_xs_mul_vec(stream, w, x_dev, y_dev, repacked);
+        dflash2_lmhead_mul_vec(stream, w, x_dev, y_dev, repacked);
         CUDA_CHECK(cudaMemcpyAsync(y.data(), y_dev, n_rows*sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -428,47 +491,18 @@ static __global__ void dflash2_project(const __grid_constant__ dflash2_rest_args
     }
 }
 
-// One warp per shortlisted row: exact IQ4_XS dot product over the 14 omitted units (supports raw and Lane-SOA repacked).
+// One warp per shortlisted row: exact IQ4_XS / Q4_K dot product over the 14 omitted units (raw or Lane-SOA repacked).
+template <ggml_type type>
 static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a, const int row, const float4 * x) {
     const int lane = threadIdx.x % 32;
     const int il   = lane / 8; // 0..3
     const int ib   = lane % 8; // 0..7
-    const int tile_row = row >> 4;
-    const int r        = row & 15;
-    const int g        = r & 7;
-    const int hi_half  = r >> 3;
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < DFLASH2_REST; ++i) {
-        float d;
-        uint8_t q4[4];
-        if (a.repacked) {
-            const char * tp = a.w + ((int64_t) tile_row * a.nu + a.units[i]) * 2176;
-            const uint32_t q4w = ((const uint32_t *) (tp + hi_half * 1024 + (ib >> 2) * 512 + (g * 4 + il) * 16))[ib & 3];
-            q4[0] = (uint8_t) (q4w & 0xFFu);
-            q4[1] = (uint8_t) ((q4w >> 8) & 0xFFu);
-            q4[2] = (uint8_t) ((q4w >> 16) & 0xFFu);
-            q4[3] = (uint8_t) (q4w >> 24);
-            const uint32_t * meta = (const uint32_t *) (tp + 2048) + g * 4 + hi_half * 2;
-            const uint32_t sl = meta[0], hd = meta[1];
-            const int ls = (((sl >> (4 * ib)) & 0x0F) | (((hd >> (2 * ib)) & 0x03) << 4)) - 32;
-            const uint16_t dh = (uint16_t) (hd >> 16);
-            d = __half2float(*(const half *) &dh) * float(ls);
-        } else {
-            const block_iq4_xs * bx = (const block_iq4_xs *) a.w + (int64_t) row * a.nu + a.units[i];
-            const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
-            d = __half2float(bx->d) * float(ls);
-            const uint8_t * qp = bx->qs + 16*ib + 4*il;
-            q4[0] = qp[0]; q4[1] = qp[1]; q4[2] = qp[2]; q4[3] = qp[3];
-        }
         const float4 x0 = x[i*64 + 8*ib + il];
         const float4 x1 = x[i*64 + 8*ib + il + 4];
-        float s =
-            float(kvalues_iq4nl[q4[0] & 0x0F]) * x0.x + float(kvalues_iq4nl[q4[1] & 0x0F]) * x0.y +
-            float(kvalues_iq4nl[q4[2] & 0x0F]) * x0.z + float(kvalues_iq4nl[q4[3] & 0x0F]) * x0.w +
-            float(kvalues_iq4nl[q4[0] >>   4]) * x1.x + float(kvalues_iq4nl[q4[1] >>   4]) * x1.y +
-            float(kvalues_iq4nl[q4[2] >>   4]) * x1.z + float(kvalues_iq4nl[q4[3] >>   4]) * x1.w;
-        sum += d * s;
+        sum += dflash2_lmhead_dot_unit<type>(a.w, row, a.units[i], a.nu, x0, x1, lane, a.repacked);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -477,6 +511,7 @@ static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a
     return sum;
 }
 
+template <ggml_type type>
 static __global__ void dflash2_complete(
         const float * logits, const dflash2_best * maxima, const float * threshold, const __grid_constant__ dflash2_rest_args a, dflash2_best * best,
         const int n_vocab, const int n_groups) {
@@ -528,7 +563,7 @@ static __global__ void dflash2_complete(
     const int n = min(n_list, DFLASH2_LIST);
     for (int i = tid/32; i < n; i += DFLASH2_THREADS/32) {
         dflash2_best b = list[i];
-        b.v += dflash2_rest(a, b.id, x) - d2_estimate(a.rows[b.id], coef);
+        b.v += dflash2_rest<type>(a, b.id, x) - d2_estimate(a.rows[b.id], coef);
         if (tid % 32 == 0) {
             best[i] = b;
         }
@@ -621,9 +656,18 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
 
     ggml_cuda_pool_alloc<dflash2_best> top(ctx.pool(), n_tokens*k);
 
-    if (dst->src[5]) { // partial IQ4_XS logits
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool use_partial = dst->src[5] != nullptr &&
+        (dst->src[5]->type == GGML_TYPE_IQ4_XS ||
+         (dst->src[5]->type == GGML_TYPE_Q4_K && ggml_cuda_soa_repack_is_active(dst->src[5], cc)));
+
+    if (dst->src[5] && !use_partial) {
+        ggml_cuda_op_mul_mat(ctx, dst->src[0]);
+    }
+
+    if (use_partial) { // partial IQ4_XS / Q4_K logits
         const ggml_tensor * w = dst->src[5];
-        GGML_ASSERT(w->type == GGML_TYPE_IQ4_XS);
+        GGML_ASSERT(w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_Q4_K);
         const uint32_t units  = ggml_get_op_params_i32(dst, 3);
         const int n_groups    = (n_vocab + DFLASH2_GROUP_P - 1)/DFLASH2_GROUP_P;
 
@@ -637,7 +681,6 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
                 rest.push_back(u);
             }
         }
-        const int cc        = ggml_cuda_info().devices[ctx.device].cc;
         const bool repacked = ggml_cuda_soa_repack_is_active(w, cc);
         if (repacked) {
             ggml_cuda_soa_repack_ensure_tensor(ctx, w);
@@ -657,13 +700,18 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
 
         dflash2_project<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(args, coef.get());
         if (repacked) {
-            ggml_cuda_soa_repack_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+            ggml_cuda_soa_repack_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
         } else {
             ggml_cuda_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
         }
         dflash2_threshold<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(maxima.get(), threshold.get(), n_groups, block);
-        dflash2_complete<<<dim3(DFLASH2_SPREAD, n_tokens), DFLASH2_THREADS, 0, ctx.stream()>>>(
-                (const float *) logits->data, maxima.get(), threshold.get(), args, best.get(), n_vocab, n_groups);
+        if (w->type == GGML_TYPE_IQ4_XS) {
+            dflash2_complete<GGML_TYPE_IQ4_XS><<<dim3(DFLASH2_SPREAD, n_tokens), DFLASH2_THREADS, 0, ctx.stream()>>>(
+                    (const float *) logits->data, maxima.get(), threshold.get(), args, best.get(), n_vocab, n_groups);
+        } else {
+            dflash2_complete<GGML_TYPE_Q4_K><<<dim3(DFLASH2_SPREAD, n_tokens), DFLASH2_THREADS, 0, ctx.stream()>>>(
+                    (const float *) logits->data, maxima.get(), threshold.get(), args, best.get(), n_vocab, n_groups);
+        }
         dflash2_merge<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(best.get(), top.get(), k);
     } else {
         const int n_groups = (n_vocab + DFLASH2_GROUP - 1)/DFLASH2_GROUP;

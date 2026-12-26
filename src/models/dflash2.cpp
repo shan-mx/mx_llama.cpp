@@ -170,7 +170,8 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         return (e && e[0]) ? (int64_t) atoi(e) : 64;
     }();
     const ggml_tensor * w = get_lm_head(*this, model);
-    const bool partial = w->type == GGML_TYPE_IQ4_XS && w->ne[0] == 6656 && n_tokens <= partial_max_tokens && n_outputs == 0 &&
+    const bool partial = (w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_Q4_K) && w->ne[0] == 6656 &&
+        n_tokens <= partial_max_tokens && n_outputs == 0 &&
         res->t_logits->op == GGML_OP_MUL_MAT && res->t_logits->src[0] == w;
 
     build_dflash2_selector(*this, model, inp_tokens, partial);

@@ -21,8 +21,8 @@ void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, int cc);
 void ggml_cuda_soa_repack_evict_range(int device, void * ptr, size_t size);
 void ggml_cuda_soa_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0);
 
-// Partial LM-head matmul over Lane-SOA repacked IQ4_XS weights (DFlash-2 shortlist, zero SMEM ring).
-void ggml_cuda_soa_repack_iq4_xs_mul_mat_part(
+// Partial LM-head matmul over Lane-SOA repacked IQ4_XS or Q4_K weights (DFlash-2 shortlist, zero SMEM ring).
+void ggml_cuda_soa_repack_mul_mat_part(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units,
         const d2_row * rows, const float * coef, d2_max * maxima);
 
