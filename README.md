@@ -1,4 +1,4 @@
-# llama.cpp-4090
+# mx_llama.cpp
 
 A high-throughput CUDA fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (based on `525dba565`), verified and benchmarked on **RTX 4090 (`sm_89`, 24 GB VRAM)** with prebuilt binaries and source builds for **NVIDIA Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`)**.
 
@@ -32,12 +32,12 @@ All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`s
 | Build / Model | Chat & Code `temp=0` (`tok/s` · `ms/step`) | Chat & Code `temp=1.0` (`tok/s` · `ms/step`) | Code Edits (`tok/s` · `ms/step`) | 12.9K Prefill | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2 Concurrent Users | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Upstream `llama.cpp` (`525dba565`)** (`IQ3_S`, Linear DFlash-2) | 128.7 (`30.32 ms`) | 125.5 (`30.44 ms`) | 304.4 (`32.19 ms`) | 3,448 tok/s | 3,382 / 208.6 (`3/3`) | 2,892 / 81.7 (`2/2`) | 133.0 tok/s | 20,248 MiB |
-| **`llama.cpp-4090`** (`IQ3_S`, Linear DFlash-2 — kernels & fusion) | 256.2 (`16.87 ms`) | 228.5 (`16.90 ms`) | 589.9 (`17.29 ms`) | 4,638 tok/s | 4,549 / 351.0 (`3/3`) | — | — | 18,892 MiB |
-| **`llama.cpp-4090`** (`IQ3_S`, Full Stack + Tree Spec) | **308.6 (`17.05 ms`)** | **273.9 (`16.86 ms`)** | **799.9 (`17.86 ms`)** | **4,628 tok/s** | **4,517 / 442.6 (`3/3`)** | **3,824 / 181.2 (`2/2`)** | **267.4 tok/s** | **18,946 MiB** |
-| **`llama.cpp-4090`** (`IQ3_XXS`, Full Stack + Tree Spec) | **291.9 (`16.65 ms`)** | **281.2 (`16.57 ms`)** | **779.4 (`17.34 ms`)** | **4,438 tok/s** | **4,362 / 428.4 (`3/3`)** | **3,725 / 181.7 (`2/2`)** | **260.0 tok/s** | **18,170 MiB** |
-| **`llama.cpp-4090`** (`dondon Q3_K_S`, Full Stack + Tree Spec) | **296.4 (`18.36 ms`)** | **251.9 (`17.13 ms`)** | **1,180.1 (`19.19 ms`)** | **4,606 tok/s** | **4,509 / 444.2 (`3/3`)** | **3,880 / 184.2 (`2/2`)** | **251.1 tok/s** | **21,796 MiB** |
-| **`llama.cpp-4090`** (`Meta INT4-Q4_K`, Full Stack + Tree Spec) | **270.4 (`18.87 ms`)** | **245.4 (`19.03 ms`)** | **1,127.2 (`20.09 ms`)** | **4,859 tok/s** | — | — | — | **23,280 MiB** |
-| **`llama.cpp-4090`** (`Unsloth UD-Q4_K_XL`, Full Stack + Tree Spec) | **268.0 (`19.61 ms`)** | **262.7 (`19.66 ms`)** | **1,101.9 (`20.55 ms`)** | **4,618 tok/s** | — | — | — | **23,280 MiB** |
+| **`mx_llama.cpp`** (`IQ3_S`, Linear DFlash-2 — kernels & fusion) | 256.2 (`16.87 ms`) | 228.5 (`16.90 ms`) | 589.9 (`17.29 ms`) | 4,638 tok/s | 4,549 / 351.0 (`3/3`) | — | — | 18,892 MiB |
+| **`mx_llama.cpp`** (`IQ3_S`, Full Stack + Tree Spec) | **308.6 (`17.05 ms`)** | **273.9 (`16.86 ms`)** | **799.9 (`17.86 ms`)** | **4,628 tok/s** | **4,517 / 442.6 (`3/3`)** | **3,824 / 181.2 (`2/2`)** | **267.4 tok/s** | **18,946 MiB** |
+| **`mx_llama.cpp`** (`IQ3_XXS`, Full Stack + Tree Spec) | **291.9 (`16.65 ms`)** | **281.2 (`16.57 ms`)** | **779.4 (`17.34 ms`)** | **4,438 tok/s** | **4,362 / 428.4 (`3/3`)** | **3,725 / 181.7 (`2/2`)** | **260.0 tok/s** | **18,170 MiB** |
+| **`mx_llama.cpp`** (`dondon Q3_K_S`, Full Stack + Tree Spec) | **296.4 (`18.36 ms`)** | **251.9 (`17.13 ms`)** | **1,180.1 (`19.19 ms`)** | **4,606 tok/s** | **4,509 / 444.2 (`3/3`)** | **3,880 / 184.2 (`2/2`)** | **251.1 tok/s** | **21,796 MiB** |
+| **`mx_llama.cpp`** (`Meta INT4-Q4_K`, Full Stack + Tree Spec) | **270.4 (`18.87 ms`)** | **245.4 (`19.03 ms`)** | **1,127.2 (`20.09 ms`)** | **4,859 tok/s** | — | — | — | **23,280 MiB** |
+| **`mx_llama.cpp`** (`Unsloth UD-Q4_K_XL`, Full Stack + Tree Spec) | **268.0 (`19.61 ms`)** | **262.7 (`19.66 ms`)** | **1,101.9 (`20.55 ms`)** | **4,618 tok/s** | — | — | — | **23,280 MiB** |
 
 Compared to upstream `llama.cpp` (`525dba565`) on `IQ3_S` at 512K: **2.40×** `temp=0` decode (`128.7 → 308.6 tok/s`), **2.18×** `temp=1.0` decode (`125.5 → 273.9 tok/s`), **2.63×** code-edit decode, **2.22×** 98K decode (`81.7 → 181.2 tok/s`), **2.01×** 2-user concurrency, **+34%** prompt prefill, and **1.30 GiB lower peak VRAM**. On the higher-fidelity mixed-precision **`dondon Q3_K_S`** (`IQ4_XS` / `IQ3_S` / `Q5_K` / `Q4_K` / `Q6_K`, 100% covered by `soa-repack`), stronger draft alignment lifts Code Edits to **1,180.1 tok/s** (`80%` draft acceptance, `mean_len = 22.6`) while keeping 98K decode at **184.2 tok/s** (`640K` fits comfortably on 24 GB with ~1.5 GiB free).
 
@@ -47,8 +47,8 @@ Because Muse Glimmer 1.5 uses a 3:1 sliding-window (`window=2048`) to full-atten
 
 | Model (`-c 1048576 -np 2`) | Chat & Code `temp=0` (`tok/s` · `ms/step`) | Chat & Code `temp=1.0` (`tok/s` · `ms/step`) | Code Edits (`tok/s` · `ms/step`) | 12.9K Prefill | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2 Concurrent Users | Peak VRAM (Free of 24 GB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`llama.cpp-4090` (`IQ3_S`)** | **308.9 (`17.04 ms`)** | **271.1 (`17.04 ms`)** | **789.4 (`18.10 ms`)** | **4,528 tok/s** | **4,467 / 434.8 (`3/3`)** | **3,795 / 180.5 (`2/2`)** | **267.9 tok/s** | **22,482 MiB (2.08 GiB free)** |
-| **`llama.cpp-4090` (`IQ3_XXS`)** | **292.1 (`16.64 ms`)** | **281.1 (`16.58 ms`)** | **774.3 (`17.46 ms`)** | **4,417 tok/s** | **4,339 / 421.2 (`3/3`)** | **3,709 / 180.2 (`2/2`)** | **260.8 tok/s** | **21,706 MiB (2.86 GiB free)** |
+| **`mx_llama.cpp` (`IQ3_S`)** | **308.9 (`17.04 ms`)** | **271.1 (`17.04 ms`)** | **789.4 (`18.10 ms`)** | **4,528 tok/s** | **4,467 / 434.8 (`3/3`)** | **3,795 / 180.5 (`2/2`)** | **267.9 tok/s** | **22,482 MiB (2.08 GiB free)** |
+| **`mx_llama.cpp` (`IQ3_XXS`)** | **292.1 (`16.64 ms`)** | **281.1 (`16.58 ms`)** | **774.3 (`17.46 ms`)** | **4,417 tok/s** | **4,339 / 421.2 (`3/3`)** | **3,709 / 180.2 (`2/2`)** | **260.8 tok/s** | **21,706 MiB (2.86 GiB free)** |
 
 ### Multi-Session Prompt Cache (`GLIMMER_CHAT_CACHE`)
 
@@ -67,7 +67,7 @@ Alternating multi-turn conversations (6.4K shared system prompt + ~1.2K tokens p
 
 ### Option 1: Prebuilt Binaries (GitHub Releases)
 
-Download the archive matching your GPU (`sm86` for RTX 30 series, `sm89` for RTX 40 series, `sm120` for RTX 50 series) from [Releases](https://github.com/shan-mx/llama.cpp-4090/releases), extract, and run:
+Download the archive matching your GPU (`sm86` for RTX 30 series, `sm89` for RTX 40 series, `sm120` for RTX 50 series) from [Releases](https://github.com/shan-mx/mx_llama.cpp/releases), extract, and run:
 
 ```bash
 LD_LIBRARY_PATH=. \
@@ -103,8 +103,8 @@ SOA_REPACK_LMHEAD=1 GLIMMER_CHAT_CACHE=1 \
 ### Option 2: Build from Source (CUDA 13.x, `sm_86` / `sm_89` / `sm_120`)
 
 ```bash
-git clone --depth 1 https://github.com/shan-mx/llama.cpp-4090.git
-cd llama.cpp-4090
+git clone --depth 1 https://github.com/shan-mx/mx_llama.cpp.git
+cd mx_llama.cpp
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON \

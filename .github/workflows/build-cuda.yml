@@ -1,4 +1,4 @@
-name: Build & Release llama.cpp-4090 (Linux x86_64 CUDA sm_86 / sm_89 / sm_120)
+name: Build & Release mx_llama.cpp (Linux x86_64 CUDA sm_86 / sm_89 / sm_120)
 
 on:
   workflow_dispatch:
@@ -111,7 +111,7 @@ jobs:
           ARCH="${{ matrix.arch }}"
           TAG="${GITHUB_REF_NAME:-dev}"
 
-          STAGE="dist/llama.cpp-4090-${TAG}-linux-x64-sm${ARCH}-cu${CUDA_VER}"
+          STAGE="dist/mx_llama.cpp-${TAG}-linux-x64-sm${ARCH}-cu${CUDA_VER}"
           mkdir -p "$STAGE"
           cp -a build/bin/llama-server build/bin/llama-bench "$STAGE/"
           find build -maxdepth 4 -name 'lib*.so*' -exec cp -an {} "$STAGE/" \;
@@ -138,7 +138,7 @@ jobs:
           built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           EOF
 
-          ARCHIVE="llama.cpp-4090-${TAG}-linux-x64-sm${ARCH}-cu${CUDA_VER}.tar.gz"
+          ARCHIVE="mx_llama.cpp-${TAG}-linux-x64-sm${ARCH}-cu${CUDA_VER}.tar.gz"
           tar -C dist -czf "$ARCHIVE" "$(basename "$STAGE")"
           sha256sum "$ARCHIVE" | tee "${ARCHIVE}.sha256"
           echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
@@ -146,7 +146,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama.cpp-4090-sm${{ matrix.arch }}
+          name: mx_llama.cpp-sm${{ matrix.arch }}
           path: |
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256
