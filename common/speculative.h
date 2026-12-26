@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "spec-tree.h"
 
 struct common_speculative;
 
@@ -29,6 +30,10 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// effective number of sequences the draft context (and the speculative state) is sized for:
+// draft.n_parallel (0 - inherit n_parallel), clamped to n_parallel
+int32_t common_speculative_draft_n_parallel(const common_params_speculative * spec, int32_t n_parallel);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -43,8 +48,9 @@ struct common_speculative_output_limits {
 };
 
 // return the output limits needed for speculative decoding
+// n_draft_cap > 0: only the first n_draft_cap sequences draft, the rest need a single output row each
 common_speculative_output_limits common_speculative_get_output_limits(
-        int32_t n_batch, int32_t n_parallel, int32_t n_draft);
+        int32_t n_batch, int32_t n_parallel, int32_t n_draft, int32_t n_draft_cap = 0);
 
 // return true if the target and draft models have compatible vocabs
 bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
@@ -79,12 +85,23 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+    common_draft_tree * result_tree = nullptr;
+    // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+    float entropy = 0.3f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+
+// drop the draft state of a sequence: no draft is generated until a new prompt is injected
+void common_speculative_invalidate(common_speculative * spec, llama_seq_id seq_id);
+
+// true if the sequence can draft: its draft state is valid for the current prompt
+bool common_speculative_can_draft(const common_speculative * spec, llama_seq_id seq_id);
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);

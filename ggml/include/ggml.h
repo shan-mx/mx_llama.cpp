@@ -417,6 +417,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_TREE_MASK,
 
         GGML_OP_UNARY,
 
@@ -2541,6 +2542,14 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // KQ mask of a batch of at most 64 tokens forming a tree (root first), expanded on device.
+    // a [n_kv + 4*n_tokens] I32: cell positions (-1: hidden), then (pos, cell, anc_lo, anc_hi) per token.
+    GGML_API struct ggml_tensor * ggml_tree_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int64_t               n_tokens,
+            int32_t               n_swa);
 
     // DSA lightning indexer
     //

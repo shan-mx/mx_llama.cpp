@@ -1109,6 +1109,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "TREE_MASK",
 
     "UNARY",
 
@@ -1130,7 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,6 +1227,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "tree_mask(a)",
 
     "unary(x)",
 
@@ -1247,7 +1249,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6930,6 +6932,26 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_tree_mask
+
+struct ggml_tensor * ggml_tree_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int64_t               n_tokens,
+        int32_t               n_swa) {
+    GGML_ASSERT(a->type == GGML_TYPE_I32 && ggml_is_vector(a) && ggml_is_contiguous(a));
+    GGML_ASSERT(n_tokens > 0 && n_tokens <= 64 && a->ne[0] > 4*n_tokens);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, a->ne[0] - 4*n_tokens, n_tokens);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+
+    result->op     = GGML_OP_TREE_MASK;
+    result->src[0] = a;
 
     return result;
 }

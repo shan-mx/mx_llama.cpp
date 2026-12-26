@@ -12,3 +12,5 @@ int ggml_cuda_smallops_mode();
 
 // Returns the number of nodes to skip after node i, or 0 if nothing was fused.
 int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+
+void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

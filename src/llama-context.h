@@ -56,7 +56,7 @@ struct llama_context {
     //   - changing samplers
     //   - changing attention type
     //   - etc.
-    void sched_reserve();
+    void sched_reserve(bool sync = true);
 
     void synchronize();
 
@@ -492,6 +492,17 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Cache one scheduler and graph pair per recurring batch shape (tree sizes, DFlash inject)
+    struct sched_slot {
+        uint32_t                            key;
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res;
+        llm_graph_result *                  gf_res_active = nullptr;
+    };
+    std::vector<sched_slot> sched_slots;
+    size_t sched_slot_get(uint32_t key);
+    void   sched_slot_swap(size_t i);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

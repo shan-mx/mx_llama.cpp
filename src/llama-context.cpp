@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -1033,9 +1034,10 @@ void llama_context::sched_sync_family() {
     }
 }
 
-void llama_context::sched_reserve() {
-    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
-    sched_sync_family();
+void llama_context::sched_reserve(bool sync) {
+    if (sync || sched_need_reserve) {
+        sched_sync_family();
+    }
 
     if (!sched_need_reserve) {
         return;
@@ -1057,6 +1059,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    sched_slots.clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -2193,6 +2196,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    const char * lph = ggml_lprof_get_phase();
+    ggml_lprof_scope lp_reuse(lph, "2_reuse_check");
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2205,7 +2210,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        lp_reuse.end();
     } else {
+        lp_reuse.end();
+        ggml_lprof_scope lp_build(lph, "3a_graph_build");
         gf_res_prev_active = nullptr;
         res->reset();
 
@@ -2229,6 +2237,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        lp_build.end();
+        ggml_lprof_scope lp_alloc(lph, "3b_graph_alloc");
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -2247,6 +2258,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        if (lph[0] == 't') ggml_lprof_since("5_prepared");
+        ggml_lprof_scope lp_in(lph, "4_set_inputs");
         // the previous graph may still read the device input
         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
             ggml_backend_sched_synchronize(sched.get());
@@ -2256,7 +2269,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (ggml_lprof_on() && ggml_lprof_mode() >= 2) { ggml_lprof_scope lp_s(lph, "4b_pre_sync"); ggml_backend_sched_synchronize(sched.get()); }
+    if (lph[0] == 't') ggml_lprof_since("6_inputs_set");
+    ggml_lprof_scope lp_sub(lph, "5_submit");
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    lp_sub.end();
+    if (lph[0] == 't') ggml_lprof_since("8_returned");
+    if (ggml_lprof_on() && ggml_lprof_mode() >= 2) { ggml_lprof_scope lp_s(lph, "6_gpu_wait"); ggml_backend_sched_synchronize(sched.get()); }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2536,6 +2555,33 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+size_t llama_context::sched_slot_get(uint32_t key) {
+    for (size_t i = 0; i < sched_slots.size(); ++i) {
+        if (sched_slots[i].key == key) {
+            return i;
+        }
+    }
+    llama_context * root = sched_child ? ctx_parent : this;
+    sched_slot slot;
+    slot.key = key;
+    slot.sched.reset(ggml_backend_sched_new_child(root->sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+            sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+    ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
+    for (auto & res : slot.gf_res) {
+        res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+    }
+    sched_slots.push_back(std::move(slot));
+    return sched_slots.size() - 1;
+}
+
+void llama_context::sched_slot_swap(size_t i) {
+    auto & slot = sched_slots[i];
+    std::swap(sched,              slot.sched);
+    std::swap(gf_res_prev,        slot.gf_res);
+    std::swap(gf_res_prev_active, slot.gf_res_active);
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2558,6 +2604,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", __func__);
         return -1;
     }
+
+    const char * lph = has_embd_row ? "inj" : cparams.ctx_other ? "dft" : "tgt";
+    ggml_lprof_phase(lph);
+    ggml_lprof_scope lp_prep(lph, "1_prep_batch_kv");
 
     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
     if (has_state_row && !supports_state_row()) {
@@ -2669,7 +2719,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    // Queue short speculative feature injection directly behind the target pass on CUDA
+    const bool inject_queued = has_embd_row && n_tokens_all <= 64 &&
+        cparams.ctx_other == ctx_parent && cparams.ctx_other->ev_layer_inp_written &&
+        strncmp(ggml_backend_dev_name(cparams.ctx_other->layer_inp_dev_dev), "CUDA", 4) == 0;
+
+    sched_reserve(!inject_queued);
 
     bool did_optimize = false;
 
@@ -2735,15 +2790,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
+    struct slot_guard {
+        llama_context * ctx;
+        size_t          i;
+        ~slot_guard() { if (ctx) { ctx->sched_slot_swap(i); } }
+    } slot = { nullptr, 0 };
+    const bool is_tree  = n_tokens_all > 1 && batch_inp.tokens[1].tree_parent >= 0;
+    const bool is_draft = cparams.ctx_other != nullptr && n_tokens_all > 1 && n_tokens_all <= 64 && n_tokens_all % 8 == 0;
+    if (has_embd_row || ((is_tree || is_draft) && !cparams.pipeline_parallel)) {
+        const bool own = n_tokens_all <= 64 && n_tokens_all % 8 == 0;
+        slot.i   = sched_slot_get((has_embd_row ? (1u << 16) : 0u) + (own ? (uint32_t) n_tokens_all : 0u));
+        slot.ctx = this;
+        sched_slot_swap(slot.i);
+    }
+
     // ordering for the layer input device buffer
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (inject_queued) {
+                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            } else {
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2790,7 +2861,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        lp_prep.end();
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ggml_lprof_scope lp_out(lph, "7_output_copy");
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -5449,6 +5522,10 @@ void llama_memory_seq_keep(
     }
 
     mem->seq_keep(seq_id);
+}
+
+bool llama_memory_seq_keep_batch(llama_memory_t mem, llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    return mem ? mem->seq_keep_batch(seq_id, idxs, n_idxs) : true;
 }
 
 void llama_memory_seq_add(

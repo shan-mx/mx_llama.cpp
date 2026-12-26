@@ -427,6 +427,28 @@ static int so_fuse_softcap(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     return g.at[g.n - 1] - i;
 }
 
+static __global__ void smallops_tree_mask(const int * __restrict__ pos, half * __restrict__ out, const int64_t ld, const int n_kv, const int n_swa) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y, N = gridDim.y;
+    if (c >= n_kv) {
+        return;
+    }
+    const int4 * tok = (const int4 *) (pos + n_kv); // position, cell, ancestor bits
+    const int4 t = tok[i];
+    bool keep = pos[c] >= 0 && pos[c] <= t.x && (n_swa <= 0 || t.x - pos[c] < n_swa);
+    for (int k = 0; keep && pos[c] >= tok[0].x && k < N; k++) {
+        keep = tok[k].y != c || ((unsigned) (k < 32 ? t.z : t.w) >> (k & 31) & 1);
+    }
+    out[i * ld + c] = keep ? 0.0f : -INFINITY;
+}
+
+void ggml_cuda_op_tree_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int n_kv = (int) dst->ne[0];
+    smallops_tree_mask<<<dim3((n_kv + 255) / 256, dst->ne[1]), 256, 0, ctx.stream()>>>(
+        (const int *) dst->src[0]->data, (half *) dst->data,
+        dst->nb[1] / sizeof(half), n_kv, ggml_get_op_params_i32(dst, 0));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 int ggml_cuda_try_fuse_smallops(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     const int mode = ggml_cuda_smallops_mode();
     switch (cgraph->nodes[i]->op) {

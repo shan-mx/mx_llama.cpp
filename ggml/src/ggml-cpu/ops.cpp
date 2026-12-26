@@ -12972,6 +12972,32 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
     }
 }
 
+// ggml_compute_forward_tree_mask
+
+void ggml_compute_forward_tree_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int64_t   n_kv  = dst->ne[0];
+    const int32_t   n_swa = ggml_get_op_params_i32(dst, 0);
+    const int32_t * pos   = (const int32_t *) dst->src[0]->data;
+    const int32_t * tok   = pos + n_kv;
+
+    const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    for (int64_t i = params->ith; i < dst->ne[1]; i += params->nth) {
+        const int32_t * t     = tok + 4*i;
+        const int32_t   p_min = n_swa > 0 ? std::max(t[0] - n_swa + 1, 0) : 0;
+        ggml_fp16_t   * out   = (ggml_fp16_t *) ((char *) dst->data + i*dst->nb[1]);
+        for (int64_t c = 0; c < n_kv; ++c) {
+            out[c] = pos[c] >= p_min && pos[c] <= t[0] ? keep : drop;
+        }
+        for (int64_t k = 0; k < dst->ne[1]; ++k) {
+            if (!((uint32_t) t[2 + k/32] >> (k % 32) & 1)) {
+                out[tok[4*k + 1]] = drop;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_lightning_indexer
 
 void ggml_compute_forward_lightning_indexer(
