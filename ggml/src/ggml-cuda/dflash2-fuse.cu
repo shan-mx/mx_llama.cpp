@@ -267,12 +267,12 @@ static int d2_fuse_conv(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
         return 0;
     }
 
-    const ggml_tensor * src0s[8];
-    ggml_tensor       * dsts[8];
+    const ggml_tensor * src0s[12];
+    ggml_tensor       * dsts[12];
     int n_mats = 0;
     int last_j = i;
 
-    for (int k = im; k < g->n_nodes && n_mats < 8; ++k) {
+    for (int k = im; k < g->n_nodes && n_mats < 12; ++k) {
         ggml_tensor * nk = g->nodes[k];
         if (ggml_cuda_is_view_or_noop(nk)) {
             continue;

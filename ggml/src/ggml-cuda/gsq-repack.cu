@@ -25,6 +25,15 @@ using namespace ggml_cuda_mma;
 static constexpr int GSQ_RP_MAX_NCG   = 4;
 static constexpr int GSQ_RP_NCOLS     = 8;
 static constexpr int GSQ_RP_NROWS     = 16;
+static constexpr int GSQ_RP_MAX_BATCH = 12;
+
+struct gsq_rp_mats {
+    const char * x[GSQ_RP_MAX_BATCH];
+    void       * dst[GSQ_RP_MAX_BATCH];
+    int          tile_end[GSQ_RP_MAX_BATCH]; // prefix sum of 16-row tiles across batched siblings
+    int          stride_dst[GSQ_RP_MAX_BATCH];
+    int          n;
+};
 
 // Prefill tile constants (matching gsq-prefill.cuh 64x128 2-blocks/SM layout)
 static constexpr int GSQ_RP_PF_M_OUT     = 64;
@@ -1307,13 +1316,12 @@ static constexpr __host__ __device__ int gsq_rp_decode_min_blocks(const ggml_typ
 template <ggml_type type, int ncg, int nw, int nv, bool has_lora, ggml_type type_dst = GGML_TYPE_F32>
 __launch_bounds__(nw * nv * WARP_SIZE, gsq_rp_decode_min_blocks(type, ncg, nw * nv))
 static __global__ void gsq_repack_mul_mat_few(
-        const char        * __restrict__ x,
+        const __grid_constant__ gsq_rp_mats mats,
         const u4_act_p2_q * __restrict__ act_q,
         const u4_act_p2_s * __restrict__ act_s,
         const float       * __restrict__ lora_b,
         const float                      lora_scale,
-        ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
-        const int nu, const int nrows_x, const int ncols_dst, const int stride_col_dst) {
+        const int nu, const int ncols_dst) {
 #if defined(TURING_MMA_AVAILABLE)
     constexpr int nwarps     = nw * nv;
     constexpr int tile_bytes = gsq_rp_tile_bytes(type);
@@ -1330,18 +1338,27 @@ static __global__ void gsq_repack_mul_mat_few(
         gsq_rp_stage_luts<type>(s_lut, tid, nwarps * WARP_SIZE);
     }
 
-    const int ntiles   = nrows_x / GSQ_RP_NROWS;
-    const int tile_row = blockIdx.x * nv + iv;
-    const bool active  = tile_row < ntiles;
-    const int safe_row = active ? tile_row : (ntiles - 1);
-    const char * tile_base = x + (int64_t) safe_row * nu * tile_bytes;
+    const int global_tile = blockIdx.x * nv + iv;
+    const int total_tiles = mats.tile_end[mats.n - 1];
+    const bool active     = global_tile < total_tiles;
+    const char * tile_base = mats.x[0];
+    int entry_tile_row = 0;
+    if (active) {
+        int m = 0;
+        while (m + 1 < mats.n && global_tile >= mats.tile_end[m]) {
+            ++m;
+        }
+        const int t0   = (m > 0) ? mats.tile_end[m - 1] : 0;
+        entry_tile_row = global_tile - t0;
+        tile_base      = mats.x[m] + (int64_t) entry_tile_row * nu * tile_bytes;
+    }
 
     float lb0 = 0.0f, lb1 = 0.0f;
     if constexpr (has_lora) {
         const int g = lane >> 2;
         if (active) {
-            lb0 = lora_scale * lora_b[tile_row * GSQ_RP_NROWS + g + 0];
-            lb1 = lora_scale * lora_b[tile_row * GSQ_RP_NROWS + g + 8];
+            lb0 = lora_scale * lora_b[entry_tile_row * GSQ_RP_NROWS + g + 0];
+            lb1 = lora_scale * lora_b[entry_tile_row * GSQ_RP_NROWS + g + 8];
         }
     }
 
@@ -1392,21 +1409,31 @@ static __global__ void gsq_repack_mul_mat_few(
         return;
     }
 
-    const int row0 = tile_row * GSQ_RP_NROWS;
+    // Recompute sibling index from __grid_constant__ mats so zero extra registers stay live across the MMA loop.
+    int m = 0;
+    while (m + 1 < mats.n && global_tile >= mats.tile_end[m]) {
+        ++m;
+    }
+    const int t0       = (m > 0) ? mats.tile_end[m - 1] : 0;
+    const int tile_row = global_tile - t0;
+    const int nrows_m  = (mats.tile_end[m] - t0) * GSQ_RP_NROWS;
+    const int stride_m = mats.stride_dst[m];
+    const int row0     = tile_row * GSQ_RP_NROWS;
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
+    dst_t * dst_m      = (dst_t *) mats.dst[m];
 #pragma unroll
     for (int c = 0; c < ncg; ++c) {
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int i = row0 + tile<16, 8, int>::get_i(l);
             const int j = c * GSQ_RP_NCOLS + tile<16, 8, int>::get_j(l);
-            if (i < nrows_x && j < ncols_dst) {
-                dst[(int64_t) j * stride_col_dst + i] = ggml_cuda_cast<dst_t>(sum[c][l]);
+            if (i < nrows_m && j < ncols_dst) {
+                dst_m[(int64_t) j * stride_m + i] = ggml_cuda_cast<dst_t>(sum[c][l]);
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncols_dst, stride_col_dst);
+    GGML_UNUSED_VARS(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst);
     NO_DEVICE_CODE;
 #endif
 }
@@ -2793,103 +2820,150 @@ void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
 
 template <ggml_type type, int nw, int nv, bool has_lora, ggml_type type_dst>
 static void launch_gsq_repack_decode_cfg(
-        const char * x, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+        const gsq_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
-        ggml_cuda_float_type_t<type_dst> * dst,
-        const int nu, const int nrows_x, const int ncols_dst, const int stride_col_dst,
-        const int ncg, cudaStream_t stream) {
+        const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
     const int lut_b  = gsq_rp_lut_bytes(type);
     const int red_b  = nv * (nw - 1) * ncg * 4 * WARP_SIZE * (int) sizeof(float);
     const int smem   = lut_b > red_b ? lut_b : red_b;
-    const int ntiles = nrows_x / GSQ_RP_NROWS;
+    const int ntiles = mats.tile_end[mats.n - 1];
     const dim3 grid((ntiles + nv - 1) / nv, 1, 1);
     const dim3 block(WARP_SIZE, nw * nv, 1);
     switch (ncg) {
-        case 1: gsq_repack_mul_mat_few<type, 1, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncols_dst, stride_col_dst); break;
-        case 2: gsq_repack_mul_mat_few<type, 2, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncols_dst, stride_col_dst); break;
-        case 3: gsq_repack_mul_mat_few<type, 3, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncols_dst, stride_col_dst); break;
-        case 4: gsq_repack_mul_mat_few<type, 4, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncols_dst, stride_col_dst); break;
+        case 1: gsq_repack_mul_mat_few<type, 1, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 2: gsq_repack_mul_mat_few<type, 2, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 3: gsq_repack_mul_mat_few<type, 3, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 4: gsq_repack_mul_mat_few<type, 4, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
         default: GGML_ABORT("unsupported ncg for gsq_repack");
     }
 }
 
 template <ggml_type type, bool has_lora>
 static void launch_gsq_repack_decode_t(
-        const char * x, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+        const gsq_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
-        void * dst, const ggml_type type_dst,
-        const int nu, const int nrows_x, const int ncols_dst, const int stride_col_dst,
-        const int ncg, cudaStream_t stream) {
-    const bool use_2x2 = (nrows_x >= 12288) || (nrows_x >= 4096 && nu >= 48);
-    const bool use_2x1 = !use_2x2 && (nrows_x >= 4096);
+        const ggml_type type_dst, const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
+    const int total_rows = mats.tile_end[mats.n - 1] * GSQ_RP_NROWS;
+    const bool use_2x2   = (total_rows >= 12288) || (total_rows >= 4096 && nu >= 48);
+    const bool use_2x1   = !use_2x2 && (total_rows >= 4096);
     if constexpr (has_lora) {
         GGML_ASSERT(type_dst == GGML_TYPE_F32);
         if (use_2x2) {
-            launch_gsq_repack_decode_cfg<type, 2, 2, true, GGML_TYPE_F32>(x, act_q, act_s, lora_b, lora_scale, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 2, 2, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         } else if (use_2x1) {
-            launch_gsq_repack_decode_cfg<type, 2, 1, true, GGML_TYPE_F32>(x, act_q, act_s, lora_b, lora_scale, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 2, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         } else {
-            launch_gsq_repack_decode_cfg<type, 4, 1, true, GGML_TYPE_F32>(x, act_q, act_s, lora_b, lora_scale, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 4, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         }
     } else if (type_dst == GGML_TYPE_F32) {
-        if (nrows_x >= 65536) {
-            launch_gsq_repack_decode_cfg<type, 1, 4, false, GGML_TYPE_F32>(x, act_q, act_s, nullptr, 0.0f, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+        if (total_rows >= 65536) {
+            launch_gsq_repack_decode_cfg<type, 1, 4, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else if (use_2x2) {
-            launch_gsq_repack_decode_cfg<type, 2, 2, false, GGML_TYPE_F32>(x, act_q, act_s, nullptr, 0.0f, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 2, 2, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else if (use_2x1) {
-            launch_gsq_repack_decode_cfg<type, 2, 1, false, GGML_TYPE_F32>(x, act_q, act_s, nullptr, 0.0f, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 2, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else {
-            launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_F32>(x, act_q, act_s, nullptr, 0.0f, (float *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+            launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         }
     } else {
-        launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_BF16>(x, act_q, act_s, nullptr, 0.0f, (nv_bfloat16 *) dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream);
+        launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_BF16>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
     }
 }
 
-static void launch_gsq_repack_decode_p2(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+static void launch_gsq_repack_decode_mats(
+        const ggml_type src0_type, const gsq_rp_mats & mats,
+        const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
-        void * dst_ptr, const ggml_type type_dst,
-        const int ncols_dst, const int stride_col_dst, const int ncg, cudaStream_t stream) {
-    if (src0->type == GGML_TYPE_Q8_0) {
-        GGML_ASSERT(lora_b == nullptr && type_dst == GGML_TYPE_F32);
-        launch_gsq_q8_0_p2_decode(ctx, src0, act_q, act_s, (float *) dst_ptr, ncols_dst, stride_col_dst, ncg, stream);
-        return;
-    }
-    const int nu      = (int) (src0->ne[0] / QK_K);
-    const int nrows_x = (int) src0->ne[1];
-    const char * x    = (const char *) src0->data;
+        const ggml_type type_dst, const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
     if (lora_b != nullptr) {
-        switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
+        switch (src0_type) {
+            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
             default: GGML_ABORT("unsupported type for gsq_repack decode+lora");
         }
     } else {
-        switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, type_dst, nu, nrows_x, ncols_dst, stride_col_dst, ncg, stream); break;
+        switch (src0_type) {
+            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
             default: GGML_ABORT("unsupported type for gsq_repack decode");
         }
+    }
+}
+
+static void launch_gsq_repack_decode_batch(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * const * src0s,
+        ggml_tensor * const * dsts,
+        char * const * dst_ptrs,
+        const int n_mats,
+        const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+        const float * lora_b, const float lora_scale,
+        const int ncol, const int ncg, cudaStream_t stream) {
+    GGML_ASSERT(n_mats >= 1 && n_mats <= GSQ_RP_MAX_BATCH);
+    bool done[GSQ_RP_MAX_BATCH] = {};
+    for (int k = 0; k < n_mats; ++k) {
+        if (done[k]) {
+            continue;
+        }
+        const ggml_tensor * w = src0s[k];
+        ggml_tensor       * d = dsts[k];
+        const float * lb_k    = (k == 0) ? lora_b : nullptr;
+        const int d_str       = (int) (d->nb[1] / d->nb[0]);
+        if (w->type == GGML_TYPE_Q8_0) {
+            GGML_ASSERT(lb_k == nullptr && d->type == GGML_TYPE_F32);
+            launch_gsq_q8_0_p2_decode(ctx, w, act_q, act_s, (float *) dst_ptrs[k], ncol, d_str, ncg, stream);
+            done[k] = true;
+            continue;
+        }
+        gsq_rp_mats mats = {};
+        const int nu     = (int) (w->ne[0] / QK_K);
+        int acc_tiles    = 0;
+        if (lb_k != nullptr) {
+            mats.x[0]          = (const char *) w->data;
+            mats.dst[0]        = dst_ptrs[k];
+            mats.tile_end[0]   = (int) (w->ne[1] / GSQ_RP_NROWS);
+            mats.stride_dst[0] = d_str;
+            mats.n             = 1;
+            done[k]            = true;
+            launch_gsq_repack_decode_mats(w->type, mats, act_q, act_s, lb_k, lora_scale, d->type, nu, ncol, ncg, stream);
+            continue;
+        }
+        for (int j = k; j < n_mats && mats.n < GSQ_RP_MAX_BATCH; ++j) {
+            if (done[j] || (j == 0 && lora_b != nullptr)) {
+                continue;
+            }
+            const ggml_tensor * wj = src0s[j];
+            ggml_tensor       * dj = dsts[j];
+            if (wj->type != w->type || dj->type != d->type || wj->ne[0] != w->ne[0]) {
+                continue;
+            }
+            acc_tiles += (int) (wj->ne[1] / GSQ_RP_NROWS);
+            mats.x[mats.n]          = (const char *) wj->data;
+            mats.dst[mats.n]        = dst_ptrs[j];
+            mats.tile_end[mats.n]   = acc_tiles;
+            mats.stride_dst[mats.n] = (int) (dj->nb[1] / dj->nb[0]);
+            mats.n++;
+            done[j] = true;
+        }
+        launch_gsq_repack_decode_mats(w->type, mats, act_q, act_s, nullptr, 0.0f, d->type, nu, ncol, ncg, stream);
     }
 }
 
@@ -3026,7 +3100,7 @@ void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, const int cc) {
             continue;
         }
         const ggml_tensor * x = mm->src[1];
-        for (int j = i + 1, n = 1; j < std::min(cgraph->n_nodes, i + 64) && n < 8; ++j) {
+        for (int j = i + 1, n = 1; j < std::min(cgraph->n_nodes, i + 64) && n < GSQ_RP_MAX_BATCH; ++j) {
             const ggml_tensor * node = cgraph->nodes[j];
             if (node->view_src != nullptr && (node->view_src == x || node->view_src == x->view_src) &&
                     node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
@@ -3120,26 +3194,32 @@ static void gsq_repack_run_multi(
             u4_quantize_p2<<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
                 s1_ptr, s1_stride, lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
 
-            for (int k = 0; k < n_mats; ++k) {
-                const ggml_tensor * w = src0s[k];
-                ggml_tensor       * d = dsts[k];
-                const float * lb_k    = (k == 0) ? lora_b : nullptr;
-                char * d_slice        = (char *) d->data + i13 * d->nb[3] + i12 * d->nb[2];
-                const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
+            if (is_few) {
+                char * dst_ptrs[GSQ_RP_MAX_BATCH];
+                for (int k = 0; k < n_mats; ++k) {
+                    dst_ptrs[k] = (char *) dsts[k]->data + i13 * dsts[k]->nb[3] + i12 * dsts[k]->nb[2];
+                }
+                launch_gsq_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
+                    act_q.get(), act_s.get(), lora_b, lora_scale, ncol, ncg_tot, stream);
+            } else {
+                for (int k = 0; k < n_mats; ++k) {
+                    const ggml_tensor * w = src0s[k];
+                    ggml_tensor       * d = dsts[k];
+                    const float * lb_k    = (k == 0) ? lora_b : nullptr;
+                    char * d_slice        = (char *) d->data + i13 * d->nb[3] + i12 * d->nb[2];
+                    const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
 
-                if (is_few) {
-                    launch_gsq_repack_decode_p2(ctx, w, act_q.get(), act_s.get(), lb_k, lora_scale,
-                        d_slice, d->type, ncol, (int) d_str, ncg_tot, stream);
-                } else if (d->type == GGML_TYPE_F32) {
-                    launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
-                        (float *) d_slice, ncol, d_str, nsets, stream);
-                } else {
-                    ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * ne11);
-                    launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
-                        dst_f32.get(), ncol, w->ne[1], nsets, stream);
-                    const auto from_f32 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
-                    GGML_ASSERT(d->type == GGML_TYPE_BF16);
-                    from_f32(dst_f32.get(), (nv_bfloat16 *) d_slice, w->ne[1] * ne11, stream);
+                    if (d->type == GGML_TYPE_F32) {
+                        launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
+                            (float *) d_slice, ncol, d_str, nsets, stream);
+                    } else {
+                        ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * ne11);
+                        launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
+                            dst_f32.get(), ncol, w->ne[1], nsets, stream);
+                        const auto from_f32 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+                        GGML_ASSERT(d->type == GGML_TYPE_BF16);
+                        from_f32(dst_f32.get(), (nv_bfloat16 *) d_slice, w->ne[1] * ne11, stream);
+                    }
                 }
             }
         }
@@ -3151,8 +3231,8 @@ void ggml_cuda_mul_mat_gsq_repack(ggml_backend_cuda_context & ctx, const ggml_te
 }
 
 void ggml_cuda_mul_mat_gsq_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
-    GGML_ASSERT(n >= 1 && n <= 8);
-    const ggml_tensor * src0s[8];
+    GGML_ASSERT(n >= 1 && n <= GSQ_RP_MAX_BATCH);
+    const ggml_tensor * src0s[GSQ_RP_MAX_BATCH];
     for (int k = 0; k < n; ++k) {
         src0s[k] = nodes[k]->src[0];
     }
@@ -3174,15 +3254,21 @@ void ggml_cuda_mul_mat_gsq_repack_prequant(
     const int nsets     = is_few ? 1 : (ncol + GSQ_RP_PF_N_OUT - 1) / GSQ_RP_PF_N_OUT;
     const int ncg_tot   = ggml_cuda_gsq_repack_p2_ncg_total(ncol);
     for (int k = 0; k < n_mats; ++k) {
-        const ggml_tensor * w = src0s[k];
-        ggml_tensor       * d = dsts[k];
-        gsq_repack_ensure(ctx, w, stream);
-        const float * lb_k  = (k == 0) ? lora_b : nullptr;
-        const int64_t d_str = (int64_t) (d->nb[1] / d->nb[0]);
-        if (is_few) {
-            launch_gsq_repack_decode_p2(ctx, w, act_q, act_s, lb_k, lora_scale,
-                d->data, d->type, ncol, (int) d_str, ncg_tot, stream);
-        } else {
+        gsq_repack_ensure(ctx, src0s[k], stream);
+    }
+    if (is_few) {
+        char * dst_ptrs[GSQ_RP_MAX_BATCH];
+        for (int k = 0; k < n_mats; ++k) {
+            dst_ptrs[k] = (char *) dsts[k]->data;
+        }
+        launch_gsq_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
+            act_q, act_s, lora_b, lora_scale, ncol, ncg_tot, stream);
+    } else {
+        for (int k = 0; k < n_mats; ++k) {
+            const ggml_tensor * w = src0s[k];
+            ggml_tensor       * d = dsts[k];
+            const float * lb_k    = (k == 0) ? lora_b : nullptr;
+            const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
             GGML_ASSERT(d->type == GGML_TYPE_F32);
             launch_gsq_repack_prefill_p2(w, act_q, act_s, lb_k, lora_scale,
                 (float *) d->data, ncol, d_str, nsets, stream);

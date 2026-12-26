@@ -258,9 +258,9 @@ static bool so_match_attn(const ggml_cgraph * cgraph, const int i, so_attn & m) 
 
 // Plan for repacked GSQ-RCO matmuls (+ optional Rank-1 LoRA) immediately reading x from smallops_norm_add_norm_p2 / smallops_attn_combine_p2.
 struct so_gsq_plan {
-    const ggml_tensor * x       = nullptr;
-    const ggml_tensor * src0[8] = {};
-    ggml_tensor       * dst [8] = {};
+    const ggml_tensor * x        = nullptr;
+    const ggml_tensor * src0[12] = {};
+    ggml_tensor       * dst [12] = {};
     int                 n_mats  = 0;
     int                 n_reads = 0;
     int                 nu      = 0;
@@ -323,7 +323,7 @@ static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const
 
     if (!matched) {
         int last_j = j;
-        for (int k = j; k < cgraph->n_nodes && plan.n_mats < 8; ++k) {
+        for (int k = j; k < cgraph->n_nodes && plan.n_mats < 12; ++k) {
             ggml_tensor * nk = cgraph->nodes[k];
             if (ggml_cuda_is_view_or_noop(nk)) {
                 continue;

@@ -2237,8 +2237,8 @@ static int ggml_cuda_try_fuse_gsq_repack(ggml_backend_cuda_context * cuda_ctx, g
         }
     }
 
-    // Pattern 2: Sibling group of repacked GSQ-RCO MUL_MATs sharing src1 (single u4_quantize_p2 pass!)
-    constexpr int MAX_RP_GROUP = 8;
+    // Pattern 2: Sibling group of repacked GSQ-RCO MUL_MATs sharing src1 (single u4_quantize_p2 + batched decode launch!)
+    constexpr int MAX_RP_GROUP = 12;
     ggml_tensor * mats[MAX_RP_GROUP];
     int           mat_idx[MAX_RP_GROUP];
     int           n_mats = 1;
@@ -2246,7 +2246,7 @@ static int ggml_cuda_try_fuse_gsq_repack(ggml_backend_cuda_context * cuda_ctx, g
     mat_idx[0] = i;
     int last_j = i;
 
-    for (int j = i + 1; j < cgraph->n_nodes && j < i + 20 && n_mats < MAX_RP_GROUP; ++j) {
+    for (int j = i + 1; j < cgraph->n_nodes && j < i + 32 && n_mats < MAX_RP_GROUP; ++j) {
         ggml_tensor * nj = cgraph->nodes[j];
         if (ggml_cuda_internal_async_reads(*cuda_ctx, nj)) {
             break;
