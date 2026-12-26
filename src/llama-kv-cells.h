@@ -127,6 +127,15 @@ public:
         return pos[i] == -1;
     }
 
+    bool has_unpackable_cell(uint32_t pos_limit) const {
+        for (const uint32_t i : used) {
+            if (seq[i].count() > 1 || pos[i] < 0 || (uint32_t) pos[i] >= pos_limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     uint32_t get_used() const {
         return used.size();
     }

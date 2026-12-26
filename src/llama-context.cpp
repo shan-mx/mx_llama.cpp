@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -435,6 +436,16 @@ llama_context::llama_context(
                                 (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
+            cparams.auto_fkvr = false;
+        }
+
+        // Compact mask-free attention attends over the unified cache directly in smallops_attn_maskfree;
+        // suppress auto_fkvr so startup graph reserve uses compact kv_pos/q_pos instead of a 1+ GiB dense F16 mask.
+        const char * mf_env = getenv("GLIMMER_MASK_FREE");
+        const bool mf_on = mf_env == nullptr || atoi(mf_env) != 0;
+        if (cparams.auto_fkvr && cparams.kv_unified && model.arch == LLM_ARCH_MUSE_GLIMMER && mf_on) {
+            LLAMA_LOG_INFO("%s: GLIMMER_MASK_FREE enabled for %s with unified KV cache, disabling auto_fkvr\n",
+                           __func__, llm_arch_name(model.arch));
             cparams.auto_fkvr = false;
         }
     }

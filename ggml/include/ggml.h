@@ -2330,6 +2330,16 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Use cell and query positions instead of a dense mask. The mask must be NULL.
+    // A cell c is visible to query row i when kv_pos[c] >= 0, kv_pos[c] <= q_pos[i]
+    // and (n_swa <= 0 or q_pos[i] - kv_pos[c] < n_swa).
+    // Only the fused smallops attention path supports this.
+    GGML_API void ggml_flash_attn_ext_set_attn_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_pos,
+            struct ggml_tensor * q_pos,
+            int32_t              n_swa);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

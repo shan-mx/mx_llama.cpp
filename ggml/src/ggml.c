@@ -5656,6 +5656,28 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_attn_pos(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kv_pos,
+        struct ggml_tensor * q_pos,
+        int32_t              n_swa) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[3] == NULL);
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(a->src[8] == NULL && a->src[9] == NULL);
+    GGML_ASSERT(kv_pos != NULL && kv_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_pos));
+    GGML_ASSERT(q_pos  != NULL && q_pos ->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(kv_pos->ne[0] == a->src[1]->ne[1]);
+    GGML_ASSERT(kv_pos->ne[1] == 1 && kv_pos->ne[2] == 1 && kv_pos->ne[3] == 1);
+    GGML_ASSERT(q_pos ->ne[0] == a->src[0]->ne[1]);
+    GGML_ASSERT(q_pos ->ne[1] == 1 && q_pos ->ne[2] == 1 && q_pos ->ne[3] == 1);
+    GGML_ASSERT(n_swa >= 0);
+
+    a->src[8] = kv_pos;
+    a->src[9] = q_pos;
+    ggml_set_op_params_i32(a, 5, n_swa);
+}
+
 void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {

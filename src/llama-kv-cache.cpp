@@ -24,6 +24,46 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+// Compact mask-free packing: (seq_id << 23) | pos, -1 sentinel for empty/unpackable cells.
+static constexpr int32_t GLIMMER_MASK_FREE_POS_SHIFT = 23;
+static constexpr int32_t GLIMMER_MASK_FREE_POS_LIMIT = 1 << GLIMMER_MASK_FREE_POS_SHIFT; // 8,388,608
+static constexpr int32_t GLIMMER_MASK_FREE_SEQ_LIMIT = 256;
+
+static int32_t glimmer_mask_free_pack(llama_seq_id seq_id, llama_pos pos) {
+    return ((int32_t) seq_id << GLIMMER_MASK_FREE_POS_SHIFT) | (int32_t) pos;
+}
+
+static bool glimmer_mask_free_packable(llama_seq_id seq_id, llama_pos pos) {
+    return seq_id >= 0 && seq_id < GLIMMER_MASK_FREE_SEQ_LIMIT &&
+           pos >= 0 && pos < GLIMMER_MASK_FREE_POS_LIMIT;
+}
+
+static uint32_t glimmer_kv_pad(uint32_t used, uint32_t cells_size) {
+    static const int mode = [] {
+        const char * e = getenv("GLIMMER_KV_PAD");
+        return (e && e[0]) ? atoi(e) : 1;
+    }();
+    if (mode <= 0) {
+        return 256u;
+    }
+    if (mode >= 256) {
+        return (uint32_t) GGML_PAD(mode, 256);
+    }
+    if (cells_size <= 4096) {
+        return 1024u;
+    }
+    if (used <= 2048) {
+        return 512u;
+    }
+    if (used <= 16384) {
+        return 1024u;
+    }
+    if (used <= 32768) {
+        return 2048u;
+    }
+    return 4096u;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -1451,17 +1491,52 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
-    // pad the n_kv value so that the graph remains constant across batches and can be reused
-    // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
+    // Stepped KV padding reduces CUDA graph recaptures as context grows.
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
+        const uint32_t n_pad = glimmer_kv_pad(cells.used_max_p1(), cells.size());
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
 
     return result;
+}
+
+bool llama_kv_cache::can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
+    if (!flash_attn || !causal_attn || hparams.use_alibi || ubatch.is_pos_2d() || layers.empty()) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        if (!layer.k || !layer.v || !layer.k->buffer || !layer.v->buffer ||
+                ggml_backend_buffer_is_host(layer.k->buffer) || ggml_backend_buffer_is_host(layer.v->buffer)) {
+            return false;
+        }
+        if (layer.k->type != GGML_TYPE_Q8_0 || layer.v->type != GGML_TYPE_Q8_0) {
+            return false;
+        }
+    }
+    if (n_stream != 1 || n_rot_k <= 0 || n_rot_v <= 0 ||
+        (swa_type != LLAMA_SWA_TYPE_NONE && swa_type != LLAMA_SWA_TYPE_STANDARD)) {
+        return false;
+    }
+    if (n_seq_max >= (uint32_t) GLIMMER_MASK_FREE_SEQ_LIMIT) {
+        return false;
+    }
+    if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq == 0 || ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr ||
+        ubatch.pos == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i] == nullptr ||
+            !glimmer_mask_free_packable(ubatch.seq_id[i][0], ubatch.pos[i])) {
+            return false;
+        }
+    }
+    return !v_cells[0].has_unpackable_cell((uint32_t) GLIMMER_MASK_FREE_POS_LIMIT);
+}
+
+int32_t llama_kv_cache::get_n_swa() const {
+    return swa_type == LLAMA_SWA_TYPE_NONE ? 0 : n_swa;
 }
 
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
@@ -1536,8 +1611,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
-
     uint32_t n_max = 0;
 
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
@@ -1551,6 +1624,8 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
+
+    const uint32_t n_pad_cur = glimmer_kv_pad(n_max, get_size());
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
@@ -2055,6 +2130,37 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.kv_pos && attn_mask.kv_pos->buffer) {
+        GGML_ASSERT(attn_mask.kv_pos->type == GGML_TYPE_I32);
+        GGML_ASSERT(attn_mask.q_pos && attn_mask.q_pos->type == GGML_TYPE_I32);
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.kv_pos->buffer));
+        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.q_pos->buffer));
+        GGML_ASSERT(causal_attn && n_stream == 1);
+        GGML_ASSERT(ubatch->n_tokens == (uint32_t) attn_mask.q_pos->ne[0]);
+
+        const auto & cells = v_cells[0];
+        int32_t * pos = (int32_t *) attn_mask.kv_pos->data;
+        for (uint32_t c = 0; c < (uint32_t) attn_mask.kv_pos->ne[0]; ++c) {
+            if (c < cells.size() && !cells.is_empty(c) && cells.seq_count(c) == 1 &&
+                glimmer_mask_free_packable(cells.seq_get(c), cells.pos_get(c))) {
+                pos[c] = glimmer_mask_free_pack(cells.seq_get(c), cells.pos_get(c));
+            } else {
+                pos[c] = -1;
+            }
+        }
+
+        int32_t * qp = (int32_t *) attn_mask.q_pos->data;
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->n_seq_id && ubatch->seq_id && ubatch->seq_id[i] &&
+                ubatch->n_seq_id[i] == 1 && glimmer_mask_free_packable(ubatch->seq_id[i][0], ubatch->pos[i])) {
+                qp[i] = glimmer_mask_free_pack(ubatch->seq_id[i][0], ubatch->pos[i]);
+            } else {
+                qp[i] = -1;
+            }
+        }
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -3348,6 +3454,14 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+bool llama_kv_cache_context::can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const {
+    return kv->can_use_compact_mask(ubatch, flash_attn, causal_attn);
+}
+
+int32_t llama_kv_cache_context::get_n_swa() const {
+    return kv->get_n_swa();
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

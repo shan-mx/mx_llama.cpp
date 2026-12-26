@@ -207,6 +207,9 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    bool    can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
+    int32_t get_n_swa() const; // 0: no window
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -453,6 +456,8 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    bool     can_use_compact_mask(const llama_ubatch & ubatch, bool flash_attn, bool causal_attn) const;
+    int32_t  get_n_swa() const;
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;

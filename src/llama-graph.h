@@ -392,12 +392,17 @@ public:
 //   rows != nullptr: [n_kv_rows, n_batch/n_slices, 1, n_slices]
 //   rows == nullptr: [n_kv,      n_batch/n_stream, 1, n_stream]
 struct llm_attn_mask {
-    ggml_tensor * raw  = nullptr;
-    ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
-    uint32_t      n_kv = 0;
+    ggml_tensor * raw    = nullptr;
+    ggml_tensor * rows   = nullptr; // I32 [n_kv_rows, n_slices]
+    ggml_tensor * kv_pos = nullptr; // I32 [n_kv], packed (seq_id << 23 | pos) or -1: compact mask
+    ggml_tensor * q_pos  = nullptr; // I32 [n_tokens], packed query position
+    uint32_t      n_kv   = 0;
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // this input was built by a graph that allows the compact mask
+    bool compact_allowed = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1390,7 +1395,10 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * kv_pos  = nullptr,
+            ggml_tensor * q_pos   = nullptr,
+                int32_t   n_swa   = 0) const;
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 
