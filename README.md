@@ -22,7 +22,7 @@ This fork introduces **in-place SoA weight repacking (`soa-repack`, zero additio
 ## Benchmarks
 
 All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`sm_89`, active GDDR6X clock 11,501 MHz), CUDA 13.5, with **pure official models** (no LoRA):
-- Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` / `IQ3_XXS.gguf`, and `Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf` (`-ot token_embd.weight=CPU`)
+- Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` / `IQ3_XXS.gguf`, `Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf`, `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (paired with `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`), and `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (the last three with `-ot token_embd.weight=CPU` for 512K headroom)
 - Vision projector: `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.6 GB)
 - Drafter: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
 - Serving setup: `-fa on -np 2 --kv-unified -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --load-mode dio`
@@ -36,6 +36,8 @@ All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`s
 | **`llama.cpp-4090`** (`IQ3_S`, Full Stack + Tree Spec) | **308.6 (`17.05 ms`)** | **273.9 (`16.86 ms`)** | **799.9 (`17.86 ms`)** | **4,628 tok/s** | **4,517 / 442.6 (`3/3`)** | **3,824 / 181.2 (`2/2`)** | **267.4 tok/s** | **18,946 MiB** |
 | **`llama.cpp-4090`** (`IQ3_XXS`, Full Stack + Tree Spec) | **291.9 (`16.65 ms`)** | **281.2 (`16.57 ms`)** | **779.4 (`17.34 ms`)** | **4,438 tok/s** | **4,362 / 428.4 (`3/3`)** | **3,725 / 181.7 (`2/2`)** | **260.0 tok/s** | **18,170 MiB** |
 | **`llama.cpp-4090`** (`dondon Q3_K_S`, Full Stack + Tree Spec) | **296.4 (`18.36 ms`)** | **251.9 (`17.13 ms`)** | **1,180.1 (`19.19 ms`)** | **4,606 tok/s** | **4,509 / 444.2 (`3/3`)** | **3,880 / 184.2 (`2/2`)** | **251.1 tok/s** | **21,796 MiB** |
+| **`llama.cpp-4090`** (`Meta INT4-Q4_K`, Full Stack + Tree Spec) | **270.4 (`18.87 ms`)** | **245.4 (`19.03 ms`)** | **1,127.2 (`20.09 ms`)** | **4,859 tok/s** | — | — | — | **23,280 MiB** |
+| **`llama.cpp-4090`** (`Unsloth UD-Q4_K_XL`, Full Stack + Tree Spec) | **268.0 (`19.61 ms`)** | **262.7 (`19.66 ms`)** | **1,101.9 (`20.55 ms`)** | **4,618 tok/s** | — | — | — | **23,280 MiB** |
 
 Compared to upstream `llama.cpp` (`525dba565`) on `IQ3_S` at 512K: **2.40×** `temp=0` decode (`128.7 → 308.6 tok/s`), **2.18×** `temp=1.0` decode (`125.5 → 273.9 tok/s`), **2.63×** code-edit decode, **2.22×** 98K decode (`81.7 → 181.2 tok/s`), **2.01×** 2-user concurrency, **+34%** prompt prefill, and **1.30 GiB lower peak VRAM**. On the higher-fidelity mixed-precision **`dondon Q3_K_S`** (`IQ4_XS` / `IQ3_S` / `Q5_K` / `Q4_K` / `Q6_K`, 100% covered by `soa-repack`), stronger draft alignment lifts Code Edits to **1,180.1 tok/s** (`80%` draft acceptance, `mean_len = 22.6`) while keeping 98K decode at **184.2 tok/s** (`640K` fits comfortably on 24 GB with ~1.5 GiB free).
 
