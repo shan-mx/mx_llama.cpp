@@ -1,3 +1,4 @@
+#include "ggml-lprof.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -2493,12 +2494,79 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+// Zero-overhead per-node CUDA event profiler (only active when LPROF=3)
+#include <string>
+#include <unordered_map>
+struct lprof_ev { cudaEvent_t ev; std::string key; std::string phase; };
+static std::vector<cudaEvent_t> lprof_pool;
+static std::vector<lprof_ev>    lprof_pending;
+static void lprof_mark(cudaStream_t stream, const std::string & key) {
+    cudaEvent_t ev;
+    if (lprof_pool.empty()) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDefault));
+    } else {
+        ev = lprof_pool.back();
+        lprof_pool.pop_back();
+    }
+    CUDA_CHECK(cudaEventRecord(ev, stream));
+    lprof_pending.push_back({ev, key, ggml_lprof_get_phase()});
+}
+static std::string lprof_key(const ggml_tensor * t, int fused) {
+    std::string n = t->name;
+    size_t p = n.find_last_of('-');
+    if (p != std::string::npos) {
+        n = n.substr(0, p);
+    }
+    if (n.rfind("node_", 0) == 0) {
+        n = "node";
+    }
+    std::string k = std::string("op/") + ggml_op_name(t->op);
+    if (t->op == GGML_OP_MUL_MAT) {
+        std::string w = t->src[0]->name;
+        if (w.rfind("blk.", 0) == 0) {
+            w = w.substr(w.find('.', 4) + 1);
+        }
+        char b[128];
+        snprintf(b, sizeof(b), "[%s %s %dx%d]", w.c_str(), ggml_type_name(t->src[0]->type), (int) t->src[0]->ne[0], (int) t->src[0]->ne[1]);
+        k += b;
+    } else {
+        k += ":" + n;
+    }
+    if (fused) {
+        k += "+f" + std::to_string(fused);
+    }
+    return k;
+}
+static void lprof_collect() {
+    std::unordered_map<std::string, std::pair<double, int>> sums;
+    for (size_t i = 1; i < lprof_pending.size(); ++i) {
+        if (lprof_pending[i].key == "begin") {
+            continue;
+        }
+        float ms = 0;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, lprof_pending[i - 1].ev, lprof_pending[i].ev));
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].first += ms * 1000.0;
+        sums[lprof_pending[i].phase + "\n" + lprof_pending[i].key].second++;
+    }
+    for (auto & [k, v] : sums) {
+        size_t p = k.find('\n');
+        ggml_lprof_add(k.substr(0, p).c_str(), (k.substr(p + 1) + " x" + std::to_string(v.second)).c_str(), v.first);
+    }
+    for (auto & e : lprof_pending) {
+        lprof_pool.push_back(e.ev);
+    }
+    lprof_pending.clear();
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (!lprof_pending.empty()) {
+        lprof_collect();
+    }
 
     GGML_UNUSED(backend);
 }
@@ -2698,6 +2766,10 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    const bool lprof_nodes = !use_cuda_graph && ggml_lprof_mode() == 3 && ggml_lprof_on();
+    if (lprof_nodes) {
+        lprof_mark(cuda_ctx->stream(), "begin");
+    }
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -2855,6 +2927,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                if (lprof_nodes && nodes_to_skip) {
+                    lprof_mark(cuda_ctx->stream(), lprof_key(node, nodes_to_skip));
+                }
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -2893,6 +2968,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (lprof_nodes) {
+                    lprof_mark(cuda_ctx->stream(), lprof_key(node, 0));
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -3001,6 +3079,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (ggml_lprof_mode() == 3) {
+        use_cuda_graph = false;
+        cuda_graph_update_required = false;
+    }
+    ggml_lprof_scope lp_cg(ggml_lprof_get_phase(), !use_cuda_graph ? "5c_cuda_direct" : cuda_graph_update_required ? "5b_cuda_capture" : "5a_cuda_launch");
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
