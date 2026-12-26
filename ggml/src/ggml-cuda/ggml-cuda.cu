@@ -2638,6 +2638,15 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
+    // Invalidate cached CUDA graphs if any repacked/pinned weight buffer on this device was evicted
+    // since the graph was captured, so recycled GPU addresses with a different layout never replay stale kernels.
+    const uint64_t cur_soa_epoch = ggml_cuda_soa_repack_epoch(cuda_ctx->device);
+    if (graph->soa_repack_epoch != cur_soa_epoch) {
+        graph->soa_repack_epoch = cur_soa_epoch;
+        graph->uid = 0;
+        res = true;
+    }
+
     if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
@@ -3053,6 +3062,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->top_k_rows.free();
 
+    // Resolve and pin/repack eligible weights BEFORE CUDA graph update/capture decisions so physical
+    // weight layout is monotonically settled before checking graph validity or beginning stream capture.
+    ggml_cuda_soa_repack_prepare_graph(*cuda_ctx, cgraph);
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -3102,9 +3115,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
-
-    // Repack newly-seen eligible weights BEFORE CUDA graph capture starts so repack is never captured into a graph.
-    ggml_cuda_soa_repack_prepare_graph(*cuda_ctx, cgraph);
 
     if (ggml_lprof_mode() == 3) {
         use_cuda_graph = false;

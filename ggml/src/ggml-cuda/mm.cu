@@ -505,16 +505,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // Zero-VRAM in-place Lane-SOA repacked path for quantized weights.
-    // Checked before F16/cuBLAS and other fallbacks so weights already repacked in-place on this device
-    // are never read by raw kernels (even for unaligned views, F16 inputs, or cross-graph scaled reuse).
-    if (!bad_padding_clear && !scale_fold &&
-            ggml_cuda_should_use_soa_repack_for_device(ctx.device, src0, src1, dst, cc)) {
-        ggml_cuda_mul_mat_soa_repack(ctx, src0, src1, dst);
+    // Atomically resolves/pins weight physical layout (PINNED_RAW vs REPACKING/REPACKED) before F16/cuBLAS
+    // and raw fallbacks, so raw kernels and captured CUDA graphs never observe a concurrent or reverse-order repack.
+    if (ggml_cuda_try_mul_mat_soa_repack(ctx, src0, src1, dst, cc, bad_padding_clear, scale_fold)) {
         return false;
     }
-
-    // Fail closed: no raw kernel (cuBLAS, MMQ, MMVQ, MMQ-few) may read a weight repacked in-place.
-    GGML_ASSERT(!ggml_cuda_soa_repack_is_repacked_range(ctx.device, src0->data, ggml_nbytes(src0)));
 
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||

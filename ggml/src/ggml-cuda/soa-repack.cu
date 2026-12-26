@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <unordered_set>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -2703,14 +2702,24 @@ static __global__ void __launch_bounds__(256) soa_swiglu_quantize_p2(
 }
 
 // ============================================================================
-// 6. Thread-safe Per-Device In-Place Repack Registry (evicted on buffer free)
+// 6. Thread-safe Per-Device Monotonic Layout Registry (evicted on buffer free)
+//    Each eligible weight address range transitions monotonically from:
+//      UNDECIDED -> PINNED_RAW                     (first raw consumer pins layout until eviction)
+//      UNDECIDED -> REPACKING -> REPACKED          (first strict SoA consumer repacks in-place)
+//    All state checks and transitions happen atomically under soa_repack_mutex().
 // ============================================================================
 
+enum class soa_layout_state : uint8_t {
+    PINNED_RAW = 0, // permanently pinned to raw GGUF layout until buffer eviction
+    REPACKING  = 1, // in-place repack in flight on another stream; readers must wait
+    REPACKED   = 2, // in-place Lane-SOA layout synchronized and visible to all streams
+};
+
 struct soa_repack_entry {
-    uintptr_t ptr;
-    size_t    nbytes;
-    ggml_type type;
-    bool      ready; // false while in-flight repack is running on another stream; true once synchronized
+    uintptr_t        ptr;
+    size_t           nbytes;
+    ggml_type        type;
+    soa_layout_state state;
 };
 
 static std::mutex & soa_repack_mutex() {
@@ -2723,9 +2732,27 @@ static std::condition_variable & soa_repack_cv() {
     return cv;
 }
 
-static std::atomic<uint32_t> & soa_repack_total_entries() {
+static std::atomic<uint32_t> & soa_repack_repacked_entries() {
     static std::atomic<uint32_t> cnt{0};
     return cnt;
+}
+
+static std::atomic<uint32_t> & soa_repack_pinned_entries() {
+    static std::atomic<uint32_t> cnt{0};
+    return cnt;
+}
+
+static std::atomic<uint64_t> & soa_repack_evict_epoch(const int device) {
+    static std::atomic<uint64_t> epochs[GGML_CUDA_MAX_DEVICES];
+    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
+    return epochs[device];
+}
+
+uint64_t ggml_cuda_soa_repack_epoch(const int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return soa_repack_evict_epoch(device).load(std::memory_order_acquire);
 }
 
 static std::unordered_map<int, std::vector<soa_repack_entry>> & soa_repack_table() {
@@ -2749,30 +2776,30 @@ static bool soa_repack_force_any_buf() {
     return en;
 }
 
-static bool soa_repack_is_repacked_exact(const int device, const ggml_tensor * src0) {
-    if (!src0 || !src0->data || soa_repack_total_entries().load(std::memory_order_acquire) == 0) {
+static bool soa_repack_ranges_overlap(const uintptr_t lo_a, const uintptr_t hi_a, const uintptr_t lo_b, const uintptr_t hi_b) {
+    return lo_a < hi_b && lo_b < hi_a;
+}
+
+static bool soa_repack_is_pinned_raw_any(const void * ptr, const size_t nbytes) {
+    if (!ptr || nbytes == 0 || soa_repack_pinned_entries().load(std::memory_order_acquire) == 0) {
         return false;
     }
-    if (src0->view_src != nullptr || src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0)) {
-        return false;
-    }
-    const uintptr_t p = (uintptr_t) src0->data;
-    const size_t nbytes = ggml_nbytes(src0);
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + nbytes;
     std::lock_guard<std::mutex> lk(soa_repack_mutex());
-    const auto it = soa_repack_table().find(device);
-    if (it == soa_repack_table().end()) {
-        return false;
-    }
-    for (const auto & e : it->second) {
-        if (e.ptr == p && e.nbytes == nbytes && e.type == src0->type) {
-            return true;
+    for (const auto & kv : soa_repack_table()) {
+        for (const auto & e : kv.second) {
+            if (e.state == soa_layout_state::PINNED_RAW &&
+                    soa_repack_ranges_overlap(lo, hi, e.ptr, e.ptr + e.nbytes)) {
+                return true;
+            }
         }
     }
     return false;
 }
 
 bool ggml_cuda_soa_repack_is_repacked_range(const int device, const void * ptr, const size_t nbytes) {
-    if (!ptr || nbytes == 0 || soa_repack_total_entries().load(std::memory_order_acquire) == 0) {
+    if (!ptr || nbytes == 0 || soa_repack_repacked_entries().load(std::memory_order_acquire) == 0) {
         return false;
     }
     const uintptr_t lo = (uintptr_t) ptr;
@@ -2783,8 +2810,8 @@ bool ggml_cuda_soa_repack_is_repacked_range(const int device, const void * ptr, 
         return false;
     }
     for (const auto & e : it->second) {
-        const uintptr_t e_hi = e.ptr + e.nbytes;
-        if (lo < e_hi && e.ptr < hi) {
+        if (e.state != soa_layout_state::PINNED_RAW &&
+                soa_repack_ranges_overlap(lo, hi, e.ptr, e.ptr + e.nbytes)) {
             return true;
         }
     }
@@ -2799,22 +2826,10 @@ static bool soa_repack_lmhead_enabled() {
     return enabled;
 }
 
-static std::unordered_map<int, std::unordered_set<uintptr_t>> & soa_repack_tied_table() {
-    static std::unordered_map<int, std::unordered_set<uintptr_t>> tbl;
-    return tbl;
-}
-
-static bool soa_repack_is_tied_embd(const void * ptr) {
-    if (!ptr) return false;
-    std::lock_guard<std::mutex> lk(soa_repack_mutex());
-    const uintptr_t p = (uintptr_t) ptr;
-    for (const auto & kv : soa_repack_tied_table()) {
-        if (kv.second.count(p)) return true;
+static bool soa_repack_eligible_static(const ggml_tensor * src0, const int cc) {
+    if (!src0 || !src0->data) {
+        return false;
     }
-    return false;
-}
-
-static bool soa_repack_eligible(const ggml_tensor * src0, const int cc) {
     if (!soa_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return false;
     }
@@ -2830,7 +2845,7 @@ static bool soa_repack_eligible(const ggml_tensor * src0, const int cc) {
     if (src0->nb[0] != ggml_type_size(src0->type) || !ggml_is_contiguous(src0)) {
         return false;
     }
-    if (strcmp(src0->name, "token_embd.weight") == 0 || soa_repack_is_tied_embd(src0->data)) {
+    if (strcmp(src0->name, "token_embd.weight") == 0) {
         return false;
     }
     if (strcmp(src0->name, "output.weight") == 0 && !soa_repack_lmhead_enabled()) {
@@ -2845,85 +2860,101 @@ static bool soa_repack_eligible(const ggml_tensor * src0, const int cc) {
     return ((uintptr_t) src0->data % 16) == 0;
 }
 
+static bool soa_repack_eligible(const ggml_tensor * src0, const int cc) {
+    if (!soa_repack_eligible_static(src0, cc)) {
+        return false;
+    }
+    return !soa_repack_is_pinned_raw_any(src0->data, ggml_nbytes(src0));
+}
+
+// Pin [lo, lo + nbytes) to raw GGUF layout under soa_repack_mutex().
+// Returns false if any overlapping range is already REPACKING or REPACKED.
+static bool soa_repack_pin_raw_locked(const int device, const uintptr_t lo, const size_t nbytes, const ggml_type type) {
+    if (lo == 0 || nbytes == 0) {
+        return true;
+    }
+    const uintptr_t hi = lo + nbytes;
+    auto & vec = soa_repack_table()[device];
+    soa_repack_entry * existing_pin = nullptr;
+    for (auto & e : vec) {
+        if (!soa_repack_ranges_overlap(lo, hi, e.ptr, e.ptr + e.nbytes)) {
+            continue;
+        }
+        if (e.state != soa_layout_state::PINNED_RAW) {
+            return false;
+        }
+        if (e.ptr <= lo && e.ptr + e.nbytes >= hi) {
+            return true;
+        }
+        existing_pin = &e;
+    }
+    if (existing_pin != nullptr) {
+        const uintptr_t new_lo = std::min(existing_pin->ptr, lo);
+        const uintptr_t new_hi = std::max(existing_pin->ptr + existing_pin->nbytes, hi);
+        existing_pin->ptr    = new_lo;
+        existing_pin->nbytes = (size_t) (new_hi - new_lo);
+        return true;
+    }
+    vec.push_back({ lo, nbytes, type, soa_layout_state::PINNED_RAW });
+    soa_repack_pinned_entries().fetch_add(1, std::memory_order_release);
+    return true;
+}
+
 void ggml_cuda_soa_repack_evict_range(const int device, void * ptr, const size_t size) {
     if (!ptr || size == 0) return;
     const uintptr_t lo = (uintptr_t) ptr;
     const uintptr_t hi = lo + size;
-    bool removed_any = false;
+    bool removed_repacked = false;
     {
         std::lock_guard<std::mutex> lk(soa_repack_mutex());
         auto it = soa_repack_table().find(device);
         if (it != soa_repack_table().end()) {
             auto & vec = it->second;
-            const size_t before = vec.size();
-            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
-                return e.ptr >= lo && e.ptr < hi;
-            }), vec.end());
-            const size_t removed = before - vec.size();
-            if (removed > 0) {
-                soa_repack_total_entries().fetch_sub((uint32_t) removed, std::memory_order_release);
-                removed_any = true;
-            }
-        }
-        auto it_t = soa_repack_tied_table().find(device);
-        if (it_t != soa_repack_tied_table().end()) {
-            for (auto s = it_t->second.begin(); s != it_t->second.end(); ) {
-                if (*s >= lo && *s < hi) {
-                    s = it_t->second.erase(s);
+            uint32_t dec_repacked = 0;
+            uint32_t dec_pinned   = 0;
+            size_t write = 0;
+            for (size_t read = 0; read < vec.size(); ++read) {
+                const auto & e = vec[read];
+                if (soa_repack_ranges_overlap(lo, hi, e.ptr, e.ptr + e.nbytes)) {
+                    if (e.state == soa_layout_state::PINNED_RAW) {
+                        dec_pinned++;
+                    } else {
+                        dec_repacked++;
+                    }
                 } else {
-                    ++s;
+                    if (write != read) {
+                        vec[write] = e;
+                    }
+                    write++;
                 }
+            }
+            vec.resize(write);
+            if (dec_repacked > 0) {
+                soa_repack_repacked_entries().fetch_sub(dec_repacked, std::memory_order_release);
+                removed_repacked = true;
+            }
+            if (dec_pinned > 0) {
+                soa_repack_pinned_entries().fetch_sub(dec_pinned, std::memory_order_release);
+            }
+            if ((dec_repacked > 0 || dec_pinned > 0) && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+                soa_repack_evict_epoch(device).fetch_add(1, std::memory_order_release);
             }
         }
     }
-    if (removed_any) {
+    if (removed_repacked) {
         soa_repack_cv().notify_all();
     }
 }
 
-static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
-    if (src0->type == GGML_TYPE_Q8_0) {
-        return;
-    }
+// Execute chunked <= 16 MiB in-place repack AFTER the caller has atomically inserted a REPACKING
+// entry for src0 and released soa_repack_mutex(). Synchronizes stream and transitions to REPACKED.
+static void soa_repack_execute_claimed(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
     const uintptr_t p    = (uintptr_t) src0->data;
     const int nu         = (int) (src0->ne[0] / QK_K);
     const int tiles      = (int) (src0->ne[1] / 16);
     const size_t t_bytes = (size_t) nu * soa_rp_tile_bytes(src0->type);
     const size_t nbytes  = (size_t) tiles * t_bytes;
     GGML_ASSERT(t_bytes > 0 && nbytes == ggml_nbytes(src0));
-
-    // Atomically check/claim in-flight repack ownership so concurrent contexts sharing the same
-    // weights wait for the single in-place repack + cudaStreamSynchronize to complete, while
-    // releasing the global mutex before GPU execution and stream synchronization to avoid deadlocks.
-    {
-        std::unique_lock<std::mutex> lk(soa_repack_mutex());
-        auto & vec = soa_repack_table()[ctx.device];
-        for (;;) {
-            const soa_repack_entry * found = nullptr;
-            for (const auto & e : vec) {
-                if (e.ptr == p) {
-                    found = &e;
-                    break;
-                }
-                // Guard against partial address overlap with another repacked weight.
-                GGML_ASSERT(!(p < e.ptr + e.nbytes && e.ptr < p + nbytes));
-            }
-            if (found != nullptr) {
-                if (found->ready) {
-                    GGML_ASSERT(found->nbytes == nbytes && found->type == src0->type);
-                    return;
-                }
-                soa_repack_cv().wait(lk);
-                continue;
-            }
-            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-            CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
-            GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
-            vec.push_back({ p, nbytes, src0->type, /*ready=*/false });
-            soa_repack_total_entries().fetch_add(1, std::memory_order_release);
-            break;
-        }
-    }
 
     // Roll back the in-flight entry if an unexpected exception unwinds before commit.
     struct rollback_guard {
@@ -2939,11 +2970,11 @@ static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
                         auto & vec = it->second;
                         const size_t before = vec.size();
                         vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
-                            return e.ptr == ptr && !e.ready;
+                            return e.ptr == ptr && e.state == soa_layout_state::REPACKING;
                         }), vec.end());
                         const size_t removed = before - vec.size();
                         if (removed > 0) {
-                            soa_repack_total_entries().fetch_sub((uint32_t) removed, std::memory_order_release);
+                            soa_repack_repacked_entries().fetch_sub((uint32_t) removed, std::memory_order_release);
                         }
                     }
                 }
@@ -2987,14 +3018,72 @@ static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
         std::lock_guard<std::mutex> lk(soa_repack_mutex());
         auto & vec = soa_repack_table()[ctx.device];
         for (auto & e : vec) {
-            if (e.ptr == p) {
-                e.ready = true;
+            if (e.ptr == p && e.state == soa_layout_state::REPACKING) {
+                e.state = soa_layout_state::REPACKED;
                 break;
             }
         }
         guard.committed = true;
     }
     soa_repack_cv().notify_all();
+}
+
+// Atomically ensure src0 is in REPACKED state unless already PINNED_RAW.
+// Returns true if src0 is REPACKED and ready for SoA kernels; false if PINNED_RAW.
+static bool soa_repack_try_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
+    if (src0->type == GGML_TYPE_Q8_0) {
+        return true;
+    }
+    const uintptr_t p    = (uintptr_t) src0->data;
+    const size_t nbytes  = ggml_nbytes(src0);
+    const uintptr_t hi   = p + nbytes;
+
+    {
+        std::unique_lock<std::mutex> lk(soa_repack_mutex());
+        auto & vec = soa_repack_table()[ctx.device];
+        for (;;) {
+            const soa_repack_entry * exact = nullptr;
+            bool pinned_raw = false;
+            for (const auto & e : vec) {
+                if (!soa_repack_ranges_overlap(p, hi, e.ptr, e.ptr + e.nbytes)) {
+                    continue;
+                }
+                if (e.state == soa_layout_state::PINNED_RAW) {
+                    pinned_raw = true;
+                    break;
+                }
+                if (e.ptr == p && e.nbytes == nbytes && e.type == src0->type) {
+                    exact = &e;
+                    break;
+                }
+                GGML_ABORT("soa_repack: partial overlap with active repacked tensor");
+            }
+            if (pinned_raw) {
+                return false;
+            }
+            if (exact != nullptr) {
+                if (exact->state == soa_layout_state::REPACKED) {
+                    return true;
+                }
+                soa_repack_cv().wait(lk);
+                continue;
+            }
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+            GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
+            vec.push_back({ p, nbytes, src0->type, soa_layout_state::REPACKING });
+            soa_repack_repacked_entries().fetch_add(1, std::memory_order_release);
+            break;
+        }
+    }
+
+    soa_repack_execute_claimed(ctx, src0, stream);
+    return true;
+}
+
+static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
+    const bool ok = soa_repack_try_ensure(ctx, src0, stream);
+    GGML_ASSERT(ok);
 }
 
 // ============================================================================
@@ -3654,8 +3743,8 @@ static bool soa_repack_can_execute_repacked(const ggml_tensor * src0, const ggml
     return soa_repack_tensor_elem_aligned(src1) && soa_repack_tensor_elem_aligned(dst);
 }
 
-bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (!soa_repack_eligible(src0, cc) || ggml_get_src_scale(dst, 0) != nullptr) {
+static bool soa_repack_strict_operands_ok(const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_get_src_scale(dst, 0) != nullptr) {
         return false;
     }
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
@@ -3671,18 +3760,130 @@ bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor
     return ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
 }
 
-bool ggml_cuda_should_use_soa_repack_for_device(const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    // Once a weight has been repacked in-place on this device, its physical bytes are in Lane-SOA layout.
-    // Route all compatible MUL_MATs (including unaligned activations/outputs, F16 inputs, and scaled matmuls
-    // whose scale is applied by ggml_cuda_op_mul_mat_scale) through soa-repack so raw kernels never misread it.
-    if (soa_repack_is_repacked_exact(device, src0)) {
-        return soa_repack_can_execute_repacked(src0, src1, dst, cc);
-    }
-    return ggml_cuda_should_use_soa_repack(src0, src1, dst, cc);
+bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    return soa_repack_eligible(src0, cc) && soa_repack_strict_operands_ok(src1, dst);
 }
 
 bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
     return ggml_cuda_should_use_soa_repack(src0, src1, dst, cc) || soa_q8_0_p2_supported(src0, src1, dst, cc);
+}
+
+// Atomically resolve and stabilize the physical layout of src0 for a MUL_MAT node under a single lock:
+// - If already REPACKING/REPACKED: waits for REPACKED if compatible (returning true so caller runs soa-repack,
+//   preserving cross-graph compatibility for unaligned/F16/scaled MUL_MAT), or aborts fail-closed if incompatible.
+// - If already PINNED_RAW: returns false (caller uses raw kernel; layout never mutates behind captured graphs).
+// - If UNDECIDED:
+//     - If strict SoA-eligible: atomically claims REPACKING, executes repack outside lock, transitions to REPACKED, returns true.
+//     - Otherwise (unaligned / F16 / scaled / bad_padding_clear / etc.): atomically pins to PINNED_RAW until buffer eviction, returns false.
+static bool soa_repack_resolve_mul_mat(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * dst,
+        const int cc,
+        const bool bad_padding_clear,
+        const bool scale_fold,
+        cudaStream_t stream) {
+    if (!src0 || !src0->data) {
+        return false;
+    }
+    const ggml_tensor * base = src0;
+    while (base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    if (!base->data || soa_rp_unit_size(base->type) == 0) {
+        return false;
+    }
+    const bool base_static_eligible = soa_repack_eligible_static(base, cc);
+    if (!base_static_eligible) {
+        // Cannot ever be repacked, so no need to pin; still fail closed if somehow overlapping a repacked range.
+        GGML_ASSERT(!ggml_cuda_soa_repack_is_repacked_range(ctx.device, src0->data, ggml_nbytes(src0)));
+        return false;
+    }
+
+    const uintptr_t p_src0   = (uintptr_t) src0->data;
+    const size_t    nb_src0  = ggml_nbytes(src0);
+    const uintptr_t hi_src0  = p_src0 + nb_src0;
+    const uintptr_t p_base   = (uintptr_t) base->data;
+    const size_t    nb_base  = ggml_nbytes(base);
+    const uintptr_t hi_base  = p_base + nb_base;
+
+    const bool can_strict_repack =
+        !bad_padding_clear && !scale_fold &&
+        src0 == base &&
+        soa_repack_strict_operands_ok(src1, dst);
+
+    const bool can_compat_repacked =
+        !bad_padding_clear && !scale_fold &&
+        src0 == base &&
+        soa_repack_can_execute_repacked(src0, src1, dst, cc);
+
+    bool need_execute_repack = false;
+    {
+        std::unique_lock<std::mutex> lk(soa_repack_mutex());
+        auto & vec = soa_repack_table()[ctx.device];
+        for (;;) {
+            const soa_repack_entry * repacked_overlap = nullptr;
+            bool exact_repacked = false;
+            bool pinned_raw     = false;
+
+            for (const auto & e : vec) {
+                const bool ov_src0 = soa_repack_ranges_overlap(p_src0, hi_src0, e.ptr, e.ptr + e.nbytes);
+                const bool ov_base = soa_repack_ranges_overlap(p_base, hi_base, e.ptr, e.ptr + e.nbytes);
+                if (!ov_src0 && !ov_base) {
+                    continue;
+                }
+                if (e.state == soa_layout_state::PINNED_RAW) {
+                    pinned_raw = true;
+                    continue;
+                }
+                repacked_overlap = &e;
+                if (src0 == base && e.ptr == p_src0 && e.nbytes == nb_src0 && e.type == src0->type) {
+                    exact_repacked = true;
+                }
+                break;
+            }
+
+            if (repacked_overlap != nullptr) {
+                if (!exact_repacked || !can_compat_repacked) {
+                    GGML_ABORT("soa_repack: incompatible MUL_MAT attempted on in-place repacked weight");
+                }
+                if (repacked_overlap->state == soa_layout_state::REPACKED) {
+                    return true;
+                }
+                // Wait for the in-flight repack + cudaStreamSynchronize on another context to finish.
+                soa_repack_cv().wait(lk);
+                continue;
+            }
+
+            if (pinned_raw) {
+                return false;
+            }
+
+            // Still UNDECIDED on this device: atomically choose either REPACKING or PINNED_RAW.
+            if (can_strict_repack) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+                GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
+                vec.push_back({ p_src0, nb_src0, src0->type, soa_layout_state::REPACKING });
+                soa_repack_repacked_entries().fetch_add(1, std::memory_order_release);
+                need_execute_repack = true;
+                break;
+            }
+
+            // First consumer chooses raw layout (unaligned / F16 / scaled / VIEW / etc.):
+            // pin the underlying weight range to RAW layout until buffer eviction so later aligned
+            // graphs or concurrent contexts cannot repack it behind this consumer or its captured CUDA graph.
+            const bool pinned_ok = soa_repack_pin_raw_locked(ctx.device, p_base, nb_base, base->type);
+            GGML_ASSERT(pinned_ok);
+            return false;
+        }
+    }
+
+    if (need_execute_repack) {
+        soa_repack_execute_claimed(ctx, src0, stream);
+    }
+    return true;
 }
 
 void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, const int cc) {
@@ -3724,10 +3925,10 @@ void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return;
     }
-    // Pass 1: Record any tensor read by non-SoA ops (GET_ROWS, CPY, MUL_MAT_ID, etc.) or accessed via
-    // a VIEW as MUL_MAT src0 so tied/shared weights are never repacked in-place if a raw consumer exists.
-    // Fail closed if a raw non-SoA consumer attempts to read a weight that was already repacked in-place.
-    auto mark_raw_consumer = [&](const ggml_tensor * t) {
+    // Pass 1: Atomically pin any tensor read by non-SoA ops (GET_ROWS, CPY, MUL_MAT_ID, etc.) or accessed via
+    // a VIEW / incompatible MUL_MAT so raw reads and repacking are mutually exclusive under a single lock.
+    // Fail closed if a raw non-SoA consumer attempts to read a weight that is already REPACKING or REPACKED.
+    auto pin_raw_consumer = [&](const ggml_tensor * t) {
         if (!t || !t->data) {
             return;
         }
@@ -3738,9 +3939,29 @@ void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
         if (!base->data || soa_rp_unit_size(base->type) == 0) {
             return;
         }
-        GGML_ASSERT(!ggml_cuda_soa_repack_is_repacked_range(ctx.device, t->data, ggml_nbytes(t)));
+        const uintptr_t lo_t = (uintptr_t) t->data;
+        const size_t    nb_t = ggml_nbytes(t);
+        const uintptr_t lo_b = (uintptr_t) base->data;
+        const size_t    nb_b = ggml_nbytes(base);
+        const bool base_eligible = soa_repack_eligible_static(base, cc);
+        if (!base_eligible && soa_repack_repacked_entries().load(std::memory_order_acquire) == 0) {
+            return;
+        }
         std::lock_guard<std::mutex> lk(soa_repack_mutex());
-        soa_repack_tied_table()[ctx.device].insert((uintptr_t) base->data);
+        const auto it = soa_repack_table().find(ctx.device);
+        if (it != soa_repack_table().end()) {
+            for (const auto & e : it->second) {
+                if (e.state != soa_layout_state::PINNED_RAW &&
+                        (soa_repack_ranges_overlap(lo_t, lo_t + nb_t, e.ptr, e.ptr + e.nbytes) ||
+                         soa_repack_ranges_overlap(lo_b, lo_b + nb_b, e.ptr, e.ptr + e.nbytes))) {
+                    GGML_ABORT("soa_repack: raw consumer attempted to read an in-place repacked weight");
+                }
+            }
+        }
+        if (base_eligible) {
+            const bool ok = soa_repack_pin_raw_locked(ctx.device, lo_b, nb_b, base->type);
+            GGML_ASSERT(ok);
+        }
     };
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -3754,32 +3975,32 @@ void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
             const bool is_iq4xs_part = src0 && src0->type == GGML_TYPE_IQ4_XS && ggml_get_op_params_i32(node, 2) != 0;
             if (src0 && !ggml_is_empty(node) && !is_iq4xs_part) {
                 if (src0->view_src != nullptr || !soa_repack_can_execute_repacked(src0, src1, node, cc)) {
-                    mark_raw_consumer(src0);
+                    pin_raw_consumer(src0);
                 }
             }
             // Any non-src0 quantized operand on MUL_MAT is read as raw layout.
             for (int k = 1; k < GGML_MAX_SRC; ++k) {
                 if (node->src[k]) {
-                    mark_raw_consumer(node->src[k]);
+                    pin_raw_consumer(node->src[k]);
                 }
             }
         } else if (node->op == GGML_OP_DFLASH2_LATTICE) {
             for (int k = 0; k < GGML_MAX_SRC; ++k) {
                 if (k != 5 && node->src[k]) {
-                    mark_raw_consumer(node->src[k]);
+                    pin_raw_consumer(node->src[k]);
                 }
             }
         } else {
             for (int k = 0; k < GGML_MAX_SRC; ++k) {
                 if (node->src[k]) {
-                    mark_raw_consumer(node->src[k]);
+                    pin_raw_consumer(node->src[k]);
                 }
             }
         }
     }
 
-    // Pass 2: Repack only weights whose nodes will actually execute via the SoA-repack path,
-    // using the exact same predicate as ggml_cuda_mul_mat / dflash2 so prepare_graph and dispatch never diverge.
+    // Pass 2: Atomically settle every MUL_MAT / DFLASH2_LATTICE weight into either REPACKED or PINNED_RAW
+    // BEFORE CUDA graph capture starts, using the exact same resolver as ggml_cuda_try_mul_mat_soa_repack.
     cudaStream_t stream = ctx.stream();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
@@ -3792,14 +4013,19 @@ void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
                 ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                 ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                 src0->view_src;
-            if (!bad_padding_clear &&
-                    ggml_cuda_should_use_soa_repack_for_device(ctx.device, src0, node->src[1], node, cc)) {
-                soa_repack_ensure(ctx, src0, stream);
+            const bool scale_fold = ggml_get_src_scale(node, 0) != NULL &&
+                (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) &&
+                ggml_nelements(ggml_get_src_scale(node, 0)) == 1;
+            soa_repack_resolve_mul_mat(ctx, src0, node->src[1], node, cc, bad_padding_clear, scale_fold, stream);
+        } else if (node->op == GGML_OP_DFLASH2_LATTICE && node->src[5]) {
+            const ggml_tensor * w = node->src[5];
+            if ((w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_Q4_K) &&
+                    soa_repack_eligible_static(w, cc)) {
+                // If already PINNED_RAW, try_ensure returns false and dflash2.cu falls back to raw layout.
+                soa_repack_try_ensure(ctx, w, stream);
+            } else {
+                pin_raw_consumer(w);
             }
-        } else if (node->op == GGML_OP_DFLASH2_LATTICE && node->src[5] &&
-                (node->src[5]->type == GGML_TYPE_IQ4_XS || node->src[5]->type == GGML_TYPE_Q4_K) &&
-                ggml_cuda_soa_repack_is_active(node->src[5], cc)) {
-            soa_repack_ensure(ctx, node->src[5], stream);
         }
     }
 }
@@ -3963,6 +4189,16 @@ static void soa_repack_run_multi(
     }
 }
 
+bool ggml_cuda_try_mul_mat_soa_repack(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const int cc, const bool bad_padding_clear, const bool scale_fold) {
+    if (!soa_repack_resolve_mul_mat(ctx, src0, src1, dst, cc, bad_padding_clear, scale_fold, ctx.stream())) {
+        return false;
+    }
+    soa_repack_run_multi(ctx, &src0, &dst, 1, src1, nullptr, nullptr, 0.0f);
+    return true;
+}
+
 void ggml_cuda_mul_mat_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     soa_repack_run_multi(ctx, &src0, &dst, 1, src1, nullptr, nullptr, 0.0f);
 }
@@ -4041,13 +4277,14 @@ void ggml_cuda_swiglu_soa_repack(
 int  ggml_cuda_soa_repack_p2_ncg_total(int ncol) { GGML_UNUSED(ncol); return 0; }
 bool ggml_cuda_soa_repack_is_active(const ggml_tensor * src0, int cc) { GGML_UNUSED_VARS(src0, cc); return false; }
 bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
-bool ggml_cuda_should_use_soa_repack_for_device(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) { GGML_UNUSED_VARS(device, src0, src1, dst, cc); return false; }
 bool ggml_cuda_soa_repack_is_repacked_range(int device, const void * ptr, size_t nbytes) { GGML_UNUSED_VARS(device, ptr, nbytes); return false; }
 bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
 void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) { GGML_UNUSED_VARS(ctx, cgraph); }
 void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, int cc) { GGML_UNUSED_VARS(cgraph, cc); }
 void ggml_cuda_soa_repack_evict_range(int device, void * ptr, size_t size) { GGML_UNUSED_VARS(device, ptr, size); }
+uint64_t ggml_cuda_soa_repack_epoch(int device) { GGML_UNUSED(device); return 0; }
 void ggml_cuda_soa_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) { GGML_UNUSED_VARS(ctx, src0); }
+bool ggml_cuda_try_mul_mat_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int cc, bool bad_padding_clear, bool scale_fold) { GGML_UNUSED_VARS(ctx, src0, src1, dst, cc, bad_padding_clear, scale_fold); return false; }
 void ggml_cuda_soa_repack_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const d2_row * rows, const float * coef, d2_max * maxima) { GGML_UNUSED_VARS(ctx, dst, units, rows, coef, maxima); GGML_ABORT("soa_repack not supported on MUSA"); }
 void ggml_cuda_mul_mat_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) { GGML_UNUSED_VARS(ctx, src0, src1, dst); GGML_ABORT("soa_repack not supported on MUSA"); }
 void ggml_cuda_mul_mat_soa_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) { GGML_UNUSED_VARS(ctx, nodes, n); GGML_ABORT("soa_repack not supported on MUSA"); }

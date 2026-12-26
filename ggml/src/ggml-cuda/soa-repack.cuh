@@ -15,13 +15,20 @@ struct d2_max;
 
 bool ggml_cuda_soa_repack_is_active(const ggml_tensor * src0, int cc);
 bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
-bool ggml_cuda_should_use_soa_repack_for_device(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 bool ggml_cuda_soa_repack_is_repacked_range(int device, const void * ptr, size_t nbytes);
 bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, int cc);
 void ggml_cuda_soa_repack_evict_range(int device, void * ptr, size_t size);
+uint64_t ggml_cuda_soa_repack_epoch(int device);
 void ggml_cuda_soa_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0);
+
+// Atomic layout-aware MUL_MAT entry for mm.cu: returns true if handled via soa-repack (either newly
+// repacked or reusing an already-repacked weight), or false if the weight is pinned/ineligible for
+// repacking and must execute on raw kernels. Never lets a raw kernel read a repacked weight.
+bool ggml_cuda_try_mul_mat_soa_repack(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        int cc, bool bad_padding_clear, bool scale_fold);
 
 // Partial LM-head matmul over Lane-SOA repacked IQ4_XS or Q4_K weights (DFlash-2 shortlist, zero SMEM ring).
 void ggml_cuda_soa_repack_mul_mat_part(
