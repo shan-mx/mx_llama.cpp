@@ -7017,7 +7017,7 @@ void ggml_dflash2_lattice_set_partial(
     struct ggml_tensor * logits = a->src[0];
 
     GGML_ASSERT(a->op == GGML_OP_DFLASH2_LATTICE);
-    GGML_ASSERT(logits->op == GGML_OP_MUL_MAT && logits->src[0]->type == GGML_TYPE_IQ4_XS);
+    GGML_ASSERT(logits->op == GGML_OP_MUL_MAT && (logits->src[0]->type == GGML_TYPE_IQ4_XS || logits->src[0]->type == GGML_TYPE_Q4_K));
 
     ggml_set_op_params_i32(logits, 2, units);
     ggml_set_op_params_i32(a, 3, units);
