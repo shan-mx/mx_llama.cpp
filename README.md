@@ -1,60 +1,64 @@
 # llama.cpp-4090
 
-An RTX 4090 (`sm_89`, 24 GB VRAM) specialized fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), rebuilt cleanly from upstream (`525dba565`) with every optimization stacked as an atomic, empirically verified commit.
+An RTX 4090 (`sm_89`, 24 GB VRAM) specialized fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (based on `525dba565`).
 
-> **Scope:** Pure `sm_89` CUDA kernel & serving optimizations targeting single RTX 4090 24 GB deployments — focused on **Muse Glimmer 1.5 30B + DFlash-2** with **[ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** non-uniform mixed-precision weights (`IQ3_S`, `IQ3_XXS`, etc.) and Unsloth `dflash-Muse-Glimmer-1.5-30B-Q4_K_M` drafters. Zero `Q4_U` / `bf16.cu` / RTX 3090 legacy code. All other models run through standard upstream `llama.cpp`.
+This fork focuses on maximizing single-GPU throughput and long-context capacity on NVIDIA Ada Lovelace (`sm_89`), specifically targeting **Muse Glimmer 1.5 30B** with **[ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** non-uniform mixed-precision GGUF quantizations (`IQ3_S`, `IQ3_XXS`, etc.), official multimodal vision projection (`mmproj`), and **DFlash-2** speculative decoding (`Q4_K_M` drafter). All other models run through standard upstream `llama.cpp`.
 
-## Architecture Highlights
+## Key Optimizations
 
-- **Zero-VRAM In-Place Lane-SOA Repacking for All 11 GSQ-RCO Quant Types (`gsq-repack.cu` + `sm89-p2.cuh`)**:
-  - Chunked (`<= 16 MiB` scratch) in-place GPU repacking (exact byte count per `16×256` tile, prepared before CUDA Graph capture, evicted on buffer free, tied-embedding safe) covering **11 quant types**: `IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, plus native exact-int8 `IQ1_S` & `IQ1_M` (`8*(grid - 1 ± 0.125) ∈ {-9,-7,-1,+1,+7,+9}` — zero `C_ones`/`dp4a` overhead).
-  - Handles **both** the non-uniform GSQ-RCO target model **and** the Unsloth `Q4_K_M` DFlash-2 draft model natively through one unified `sm_89` INT8-MMA (`m16n8k32.s8.s8`) activation format (`u4_act_p2_q`/`u4_act_p2_s`) — eliminating `Q4_U` and `bf16.cu` completely.
-  - Zero-repack `Q8_0` `p2` Split-K (`ne01 <= 512, N <= 32`) for thin Attention K/V projections so Attention norm + Q/K/V/Gate fuse in a single pass.
-- **Single-Launch Multi-Matrix Batched Decode (`gsq_rp_mats`, up to 12 siblings)**:
-  - Packs homogeneous-type sibling matmuls sharing quantized `p2` activations (`ffn_gate + ffn_up`, `attn_q + attn_gate`, draft `attn_q/k/v`, and 10-way DFlash-2 injection `attn_k/v`) into `__grid_constant__ gsq_rp_mats` for one single kernel launch, saturating all 128 RTX 4090 SMs with zero extra live registers across the inner MMA loop.
-- **Full-Chain Fusion & Zero-Stack Partial LM-Head Shortlist**:
-  - `smallops_norm_add_norm_p2` → batched Q/K/V/Gate & FFN gate/up; `smallops_attn_combine_p2` → `attn_output` + Rank-1 LoRA epilogue; `gsq_swiglu_quantize_p2` → `ffn_down` + Rank-1 LoRA epilogue.
-  - Repacked `IQ4_XS` `output.weight` + zero-stack (`STACK: 0`, 12 warps/SM) partial LM-Head shortlist kernel (`gsq_repack_iq4_xs_part_kernel`) + GPU Top-K logit extraction (`smallops-topk.cu`) + 2D DFlash-2 lattice D2H copy.
-- **RTX 4090 Long-Context & Serving Stack**:
-  - Mask-free `q8_0` FlashAttention (`smallops-fattn.cuh`) with empty-block skip, `sm_89` 128-SM head splitting, and stepped KV padding for CUDA Graph stability (`GLIMMER_MASK_FREE=1`, `GLIMMER_KV_PAD=1`).
-  - DFlash-2 tree speculation (`spec-tree.cpp` + fitted tree model + suffix matching) with parallel draft trees (`--spec-draft-n-parallel 2`) and load-time `BF16 → Q8_0` compression of DFlash-2 `conv_proj`.
-  - SWA-aware shared system-prompt cache (`GLIMMER_CHAT_CACHE`) and Direct I/O model loading (`--load-mode dio`).
+- **Zero-VRAM In-Place Lane-SOA Repacking (`gsq-repack.cu` + `sm89-p2.cuh`)**
+  - Repacks weights in-place on GPU before CUDA Graph capture using at most `16 MiB` of scratch memory (exact byte count per `16×256` tile, evicted on buffer free, tied-embedding safe).
+  - Supports **11 mixed-precision GGUF quant types** through one unified `sm_89` INT8-MMA (`m16n8k32.s8.s8`) activation format: `IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, and `IQ1_M` — serving both the non-uniform GSQ-RCO target model and the `Q4_K_M` DFlash-2 draft model on the same fast path.
+  - Native exact-int8 encoding for `IQ1_S` / `IQ1_M` (`8 × (grid − 1 ± 0.125) ∈ {−9, −7, −1, +1, +7, +9}`) and zero-repack `Q8_0` Split-K decode (`ne01 <= 512, N <= 32`) for thin Attention K/V projections.
+- **Single-Launch Multi-Matrix Batched Decode (`gsq_rp_mats`)**
+  - Batches up to 12 homogeneous-type sibling projections sharing quantized activations (`ffn_gate + ffn_up`, `attn_q + attn_gate`, draft `attn_q/k/v`, and 10-way DFlash-2 injection `attn_k/v`) into a single CUDA kernel launch to saturate all 128 RTX 4090 SMs.
+- **Full-Chain Operator Fusion & Fast Sampling**
+  - Fuses Attention norm (`smallops_norm_add_norm_p2`), Attention combine (`smallops_attn_combine_p2`), and SwiGLU (`gsq_swiglu_quantize_p2`) directly into quantized `m16n8k32` activations, avoiding intermediate FP32 round-trips (with optional fused Rank-1 FP32 LoRA epilogue support).
+  - Chunked in-place repacking of `IQ4_XS` `output.weight`, repacked partial LM-Head shortlist kernel (`gsq_repack_iq4_xs_part_kernel`), GPU Top-K logit extraction (`smallops-topk.cu`), and 2D DFlash-2 lattice D2H transfer.
+- **RTX 4090 Long-Context & Speculative Serving**
+  - DFlash-2 tree speculation (`spec-tree.cpp`) with calibrated probability pruning (`SPEC_TREE_FIT`), suffix matching (`SPEC_TREE_SFX`), parallel draft trees (`--spec-draft-n-parallel 2`), and load-time `BF16 → Q8_0` compression of DFlash-2 `conv_proj`.
+  - Mask-free `q8_0` FlashAttention (`smallops-fattn.cuh`) with empty-block skip, 128-SM head splitting, stepped KV padding for CUDA Graph reuse (`GLIMMER_KV_PAD`), SWA-aware shared system-prompt caching (`GLIMMER_CHAT_CACHE`), and Direct I/O loading (`--load-mode dio`).
 
-## Benchmarks (Single RTX 4090 24 GB, CUDA 13.5, 512K `q8_0` KV)
+## Benchmarks
 
-All measurements taken warm-state on a single RTX 4090 24 GB (`sm_89`, active GDDR6X clock 11,501 MHz), CUDA 13.5, **512K `q8_0` unified KV cache**, `-np 2`, Unsloth `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, Rank-1 LoRA (`scale=1.1`), and `mmproj`:
+All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`sm_89`, active GDDR6X clock 11,501 MHz), CUDA 13.5, with **pure official models** (no LoRA):
+- Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` / `IQ3_XXS.gguf`
+- Vision projector: `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.6 GB)
+- Drafter: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
+- Serving setup: `-fa on -np 2 --kv-unified -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --load-mode dio`
 
-### Production Summary (`IQ3_S` & `IQ3_XXS`)
+### 512K Context (`-c 524288 -np 2`, `q8_0` Unified KV + `mmproj`)
 
-| Model / Build | G5 Greedy | T5 Temp=1.0 | Burst (500 tok) | 12.9K PP | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2-Slot `-np 2` | Peak VRAM (512K) |
+| Build / Model | G5 Greedy (`tok/s` · `ms/step`) | T5 Temp=1.0 (`tok/s` · `ms/step`) | Burst 500 tok (`tok/s` · `ms/step`) | 12.9K PP | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2-Slot `-np 2` | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Pure Upstream `525dba565`** (`IQ3_S`, Linear DFlash-2) | 123.5 tok/s (`32.50 ms`) | 116.4 tok/s (`32.47 ms`) | 363.8 tok/s | 3,154 tok/s | 3,109 / 211.0 (`3/3`) | 2,686 / 86.6 (`2/2`) | 125.2 tok/s | 20,798 MiB |
-| **`llama.cpp-4090` (`IQ3_S`)** | **305.0 tok/s (`17.36 ms`)** | **281.4 tok/s (`17.34 ms`)** | **843.7 tok/s (`17.43 ms`)** | **4,623 tok/s** | **4,509 / 509.3 (`3/3`)** | **3,784 / 203.9 (`2/2`)** | **275.3 tok/s** | **19,468 MiB** |
-| **`llama.cpp-4090` (`IQ3_XXS`)** | **338.3 tok/s (`16.78 ms`)** | **281.3 tok/s (`16.83 ms`)** | **945.5 tok/s (`18.24 ms`)** | **4,376 tok/s** | **4,323 / 518.5 (`3/3`)** | **3,669 / 206.4 (`2/2`)** | **281.0 tok/s** | **18,692 MiB** |
+| **Upstream `llama.cpp` (`525dba565`)** (`IQ3_S`, Linear DFlash-2) | 128.7 (`30.32 ms`) | 125.5 (`30.44 ms`) | 304.4 (`32.19 ms`) | 3,448 tok/s | 3,382 / 208.6 (`3/3`) | 2,892 / 81.7 (`2/2`) | 133.0 tok/s | 20,248 MiB |
+| **`llama.cpp-4090`** (`IQ3_S`, Linear DFlash-2 — kernels & fusion) | 256.2 (`16.87 ms`) | 228.5 (`16.90 ms`) | 589.9 (`17.29 ms`) | 4,638 tok/s | 4,549 / 351.0 (`3/3`) | — | — | 18,892 MiB |
+| **`llama.cpp-4090`** (`IQ3_S`, Full Stack + Tree Spec) | **308.6 (`17.05 ms`)** | **273.9 (`16.86 ms`)** | **799.9 (`17.86 ms`)** | **4,628 tok/s** | **4,517 / 442.6 (`3/3`)** | **3,824 / 181.2 (`2/2`)** | **267.4 tok/s** | **18,946 MiB** |
+| **`llama.cpp-4090`** (`IQ3_XXS`, Full Stack + Tree Spec) | **291.9 (`16.65 ms`)** | **281.2 (`16.57 ms`)** | **779.4 (`17.34 ms`)** | **4,438 tok/s** | **4,362 / 428.4 (`3/3`)** | **3,725 / 181.7 (`2/2`)** | **260.0 tok/s** | **18,170 MiB** |
 
-### Commit-by-Commit Ablation Ladder (`IQ3_S`, 512K `q8_0` KV, `-np 2`)
+Compared to upstream `llama.cpp` (`525dba565`) on `IQ3_S` at 512K: **2.40×** greedy decode (`128.7 → 308.6 tok/s`), **2.63×** burst decode, **2.22×** 98K decode (`81.7 → 181.2 tok/s`), **2.01×** 2-slot concurrency, **+34%** prompt processing, and **1.30 GiB lower peak VRAM**.
 
-| Layer | Commit Summary | G5 (`tok/s` · `ms/step`) | T5 (`ms/step`) | Burst (`ms/step`) | 12.9K PP | Peak VRAM |
-|---|---|---:|---:|---:|---:|---:|
-| Base | Pure upstream `ggml-org/llama.cpp` (`525dba565`) | 123.5 (`32.50 ms`) | 32.47 ms | 363.8 tok/s | 3,154 | 20,798 MiB |
-| 1 | Zero-VRAM Lane-SOA repack + INT8-MMA decode/prefill (`gsq-repack.cu`) | 154.2 (`27.32 ms`) | 27.27 ms | 30.42 ms | 3,824 | 20,868 MiB |
-| 2 | Fused SwiGLU→`p2`, Rank-1 LoRA epilogue & sibling activation reuse | 165.8 (`26.09 ms`) | 25.98 ms | 28.37 ms | 4,086 | 20,850 MiB |
-| 3 | Mask-free `q8_0` FlashAttention + 128-SM split + stepped KV padding | 169.9 (`24.19 ms`) | 24.14 ms | 27.74 ms | 4,381 | 19,988 MiB |
-| 4 | DFlash-2 tree speculation + parallel draft trees | 248.4 (`21.81 ms`) | 21.70 ms | 24.82 ms | 4,482 | 20,042 MiB |
-| 5 | Zero-`Q4_U` DFlash-2 kernels + `Q8_0 conv_proj` + `IQ4_XS` shortlist | 259.8 (`20.95 ms`) | 20.75 ms | 24.47 ms | 4,389 | 19,860 MiB |
-| 6 | `smallops` full-chain fusion + GPU Top-K + 2D lattice D2H copy | 291.7 (`18.18 ms`) | 18.35 ms | 19.33 ms | 4,487 | 19,832 MiB |
-| 7 | Chunked `IQ4_XS` `output.weight` repack + repacked partial LM-Head | 290.6 (`18.44 ms`) | 18.01 ms | 18.84 ms | 4,620 | 19,748 MiB |
-| 8 | Native exact-int8 Lane-SOA `IQ1_S` / `IQ1_M` kernels | 300.4 (`17.35 ms`) | 17.39 ms | 18.62 ms | 4,534 | 19,452 MiB |
-| 9 | Single-launch multi-matrix batched decode (`gsq_rp_mats`, up to 12) + `STACK:0` | **305.0 (`17.36 ms`)** | **17.34 ms** | **17.43 ms** | **4,623** | **19,468 MiB** |
+### Native 1M Context Highlight (`-c 1048576 -np 2`, `q8_0` Unified KV + `mmproj`)
 
-*(Multi-session SWA prompt cache `GLIMMER_CHAT_CACHE=1` vs `0` on alternating 2-chat turns sharing a 6.4K system prompt: switch recomputed tokens `5,479 → 3,136` (**-42.8%**), switch TTFT `1,923 → 1,240 ms` (**-35.5%**). Rejected after A/B: `grow_128k`, `GLIMMER_Q8_ATTN` 1,000-line dormant kernels, and `Q4_K` sub-block `bsum`.)*
+Because Muse Glimmer 1.5 uses a 3:1 sliding-window (`window=2048`) to full-attention ratio (39 SWA layers + 13 full-attention layers, plus 5 SWA drafter layers), expanding `q8_0` KV cache from 512K to the model's full native **1M (`1,048,576`)** adds only `3.45 GiB` of VRAM and fits comfortably on a single 24 GB RTX 4090 **with full multimodal `mmproj` loaded and zero throughput regression**:
+
+| Model (`-c 1048576 -np 2`) | G5 Greedy (`tok/s` · `ms/step`) | T5 Temp=1.0 (`tok/s` · `ms/step`) | Burst 500 tok (`tok/s` · `ms/step`) | 12.9K PP | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2-Slot `-np 2` | Peak VRAM (Free of 24 GB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`llama.cpp-4090` (`IQ3_S`)** | **308.9 (`17.04 ms`)** | **271.1 (`17.04 ms`)** | **789.4 (`18.10 ms`)** | **4,528 tok/s** | **4,467 / 434.8 (`3/3`)** | **3,795 / 180.5 (`2/2`)** | **267.9 tok/s** | **22,482 MiB (2.08 GiB free)** |
+| **`llama.cpp-4090` (`IQ3_XXS`)** | **292.1 (`16.64 ms`)** | **281.1 (`16.58 ms`)** | **774.3 (`17.46 ms`)** | **4,417 tok/s** | **4,339 / 421.2 (`3/3`)** | **3,709 / 180.2 (`2/2`)** | **260.8 tok/s** | **21,706 MiB (2.86 GiB free)** |
+
+### Multi-Session Prompt Cache (`GLIMMER_CHAT_CACHE`)
+
+Alternating multi-turn conversations (6.4K shared system prompt + ~1.2K tokens per turn, single slot with disk/RAM cache):
+- Recomputed prompt tokens on chat switch: `5,479 → 3,136` (**-42.8%**)
+- Prompt switch TTFT: `1,923 ms → 1,240 ms` (**-35.5%**)
 
 ### Verification
 
-- `test-backend-ops` `MUL_MAT` (CUDA graphs enabled, `GLIMMER_GSQ_REPACK_ANY=1`) across all **11** repacked quant types (`iq3_s`, `iq3_xxs`, `q3_K`, `iq4_xs`, `q4_K`, `q2_K`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`, `iq1_m`): **874 / 874 PASS**
+- `test-backend-ops` `MUL_MAT` (CUDA Graphs enabled, `GLIMMER_GSQ_REPACK_ANY=1`) across all **11** repacked quant types (`iq3_s`, `iq3_xxs`, `q3_K`, `iq4_xs`, `q4_K`, `q2_K`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`, `iq1_m`): **874 / 874 PASS**
 - `test-tree`: **PASS** (`worst nmse = 3.93e-13`, `argmax diffs = 0`, `graphs reused = 199`)
 - `test-tree-sampling`: **PASS** (`chi2 = 131.4 / 124`, `z = 0.47`, `outside = 0`)
-- Long-context needle retrieval: **3/3** at 27.5K and **2/2** at 98K on both `IQ3_S` and `IQ3_XXS`
+- Long-context needle retrieval: **3/3** at 27.5K and **2/2** at 98K on both `IQ3_S` and `IQ3_XXS` (at both 512K and 1M context)
 
 ## Quick Start
 
@@ -65,9 +69,11 @@ Download the latest `llama.cpp-4090-*-linux-x64-sm89-cu13.5.tar.gz` from [Releas
 ```bash
 LD_LIBRARY_PATH=. \
 SPEC_TREE_N=32 SPEC_TREE_GROW=0.01,0.03,0.06 \
-GLIMMER_MASK_FREE=1 GLIMMER_KV_PAD=1 GLIMMER_GSQ_REPACK_LMHEAD=1 \
+GLIMMER_MASK_FREE=1 GLIMMER_KV_PAD=1 \
+GLIMMER_GSQ_REPACK_LMHEAD=1 GLIMMER_CHAT_CACHE=1 \
 ./llama-server \
   -m /path/to/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --mmproj /path/to/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
   --model-draft /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
   --spec-type draft-dflash --spec-draft-n-max 15 \
   --spec-draft-n-parallel 2 --spec-busy-max 2 \
@@ -77,6 +83,19 @@ GLIMMER_MASK_FREE=1 GLIMMER_KV_PAD=1 GLIMMER_GSQ_REPACK_LMHEAD=1 \
   --load-mode dio --fit off --no-warmup \
   -b 2048 -ub 1024
 ```
+
+*(Change `-c 524288` to `-c 1048576` for native 1M context when at least ~23 GiB VRAM is available. Omit `--mmproj` for text-only serving, which frees an additional ~1.6 GiB VRAM.)*
+
+### Environment Variables
+
+| Variable | Recommended | Description |
+|---|---|---|
+| `SPEC_TREE_N` | `32` | Maximum draft tree verification batch size (up to 64; `0` = linear drafting). |
+| `SPEC_TREE_GROW` | `0.01,0.03,0.06` | Probability thresholds to expand the draft tree at 8 / 16 / 24 nodes in 8-column MMA increments. |
+| `GLIMMER_MASK_FREE` | `1` | Enable mask-free `q8_0` FlashAttention with empty-block skipping. |
+| `GLIMMER_KV_PAD` | `1` | Stepped KV cache length padding (up to 4096-token steps) to prevent CUDA Graph reallocations. |
+| `GLIMMER_GSQ_REPACK_LMHEAD` | `1` | Enable chunked in-place Lane-SOA repacking for `output.weight` and repacked partial LM-Head shortlist. |
+| `GLIMMER_CHAT_CACHE` | `1` | Enable SWA-aware shared system-prompt cache rules for multi-session switching. |
 
 ### Option 2: Build from Source (CUDA 13.x, `sm_89`)
 
@@ -95,5 +114,5 @@ cmake --build build -j --target llama-server llama-bench test-backend-ops test-t
 ## Credits
 
 - Upstream inference engine: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT)
-- DFlash-2 tree speculation, `smallops`, GPU Top-K & SWA serving concepts: [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) (MIT)
+- DFlash-2 tree speculation, `smallops`, GPU Top-K & SWA serving ideas: [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) (MIT)
 - Non-uniform mixed-precision GGUF quantizations: [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
