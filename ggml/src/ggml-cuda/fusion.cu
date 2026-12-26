@@ -190,7 +190,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     // do not let raw MMVQ read in-place Lane-SOA repacked weights
-    if (tensor->op == GGML_OP_MUL_MAT && ggml_cuda_soa_repack_is_active(src0, cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT &&
+            (ggml_cuda_soa_repack_is_active(src0, cc) ||
+             ggml_cuda_soa_repack_is_repacked_range(ggml_cuda_get_device(), src0->data, ggml_nbytes(src0)))) {
         return false;
     }
 
@@ -256,7 +258,10 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     const ggml_tensor * y    = up->src[1];
     const int           cc   = ggml_cuda_info().devices[device].cc;
 
-    if (up->op == GGML_OP_MUL_MAT && (ggml_cuda_soa_repack_is_active(x_up, cc) || ggml_cuda_soa_repack_is_active(gate->src[0], cc))) {
+    if (up->op == GGML_OP_MUL_MAT &&
+            (ggml_cuda_soa_repack_is_active(x_up, cc) || ggml_cuda_soa_repack_is_active(gate->src[0], cc) ||
+             ggml_cuda_soa_repack_is_repacked_range(device, x_up->data, ggml_nbytes(x_up)) ||
+             ggml_cuda_soa_repack_is_repacked_range(device, gate->src[0]->data, ggml_nbytes(gate->src[0])))) {
         return false;
     }
 
@@ -2134,7 +2139,7 @@ static bool ggml_cuda_can_move_before(const ggml_cgraph * cgraph, int first, int
 }
 
 // whether node is a MUL_MAT on src1 that ggml_cuda_mul_mat runs with MMVQ, in the form the group takes (the caller checks that src1 is contiguous and 2D)
-static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int cc) {
+static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int device, const int cc) {
     if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
             !ggml_cuda_mul_mat_vec_q_group_candidate(node)) {
         return false;
@@ -2147,6 +2152,7 @@ static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const gg
     }
     // the order of ggml_cuda_mul_mat for a quantized weight: soa_repack, few-row MMQ, then MMVQ
     return !ggml_cuda_soa_repack_is_active(src0, cc) &&
+        !ggml_cuda_soa_repack_is_repacked_range(device, src0->data, ggml_nbytes(src0)) &&
         ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
 }
 
@@ -2163,7 +2169,7 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     }
 
     int n = 0;
-    while (n < MMVQ_MAX_GROUP_SIZE && i + n < cgraph->n_nodes && ggml_cuda_mul_mat_vec_q_groupable(nodes[n], src1, cc)) {
+    while (n < MMVQ_MAX_GROUP_SIZE && i + n < cgraph->n_nodes && ggml_cuda_mul_mat_vec_q_groupable(nodes[n], src1, cuda_ctx->device, cc)) {
         ++n;
     }
     // the last members stay out when a bias or gate/up + GLU fusion after the group reads them

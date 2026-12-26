@@ -12,6 +12,8 @@
 #include "soa-repack.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <unordered_set>
 #include <cstring>
 #include <mutex>
@@ -2708,11 +2710,22 @@ struct soa_repack_entry {
     uintptr_t ptr;
     size_t    nbytes;
     ggml_type type;
+    bool      ready; // false while in-flight repack is running on another stream; true once synchronized
 };
 
 static std::mutex & soa_repack_mutex() {
     static std::mutex m;
     return m;
+}
+
+static std::condition_variable & soa_repack_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+
+static std::atomic<uint32_t> & soa_repack_total_entries() {
+    static std::atomic<uint32_t> cnt{0};
+    return cnt;
 }
 
 static std::unordered_map<int, std::vector<soa_repack_entry>> & soa_repack_table() {
@@ -2736,13 +2749,44 @@ static bool soa_repack_force_any_buf() {
     return en;
 }
 
-static bool soa_repack_is_repacked(const int device, const void * ptr) {
-    const uintptr_t p = (uintptr_t) ptr;
+static bool soa_repack_is_repacked_exact(const int device, const ggml_tensor * src0) {
+    if (!src0 || !src0->data || soa_repack_total_entries().load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    if (src0->view_src != nullptr || src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0)) {
+        return false;
+    }
+    const uintptr_t p = (uintptr_t) src0->data;
+    const size_t nbytes = ggml_nbytes(src0);
     std::lock_guard<std::mutex> lk(soa_repack_mutex());
     const auto it = soa_repack_table().find(device);
-    if (it == soa_repack_table().end()) return false;
+    if (it == soa_repack_table().end()) {
+        return false;
+    }
     for (const auto & e : it->second) {
-        if (e.ptr == p) return true;
+        if (e.ptr == p && e.nbytes == nbytes && e.type == src0->type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_cuda_soa_repack_is_repacked_range(const int device, const void * ptr, const size_t nbytes) {
+    if (!ptr || nbytes == 0 || soa_repack_total_entries().load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    const uintptr_t lo = (uintptr_t) ptr;
+    const uintptr_t hi = lo + nbytes;
+    std::lock_guard<std::mutex> lk(soa_repack_mutex());
+    const auto it = soa_repack_table().find(device);
+    if (it == soa_repack_table().end()) {
+        return false;
+    }
+    for (const auto & e : it->second) {
+        const uintptr_t e_hi = e.ptr + e.nbytes;
+        if (lo < e_hi && e.ptr < hi) {
+            return true;
+        }
     }
     return false;
 }
@@ -2805,37 +2849,109 @@ void ggml_cuda_soa_repack_evict_range(const int device, void * ptr, const size_t
     if (!ptr || size == 0) return;
     const uintptr_t lo = (uintptr_t) ptr;
     const uintptr_t hi = lo + size;
-    std::lock_guard<std::mutex> lk(soa_repack_mutex());
-    auto it = soa_repack_table().find(device);
-    if (it != soa_repack_table().end()) {
-        auto & vec = it->second;
-        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
-            return e.ptr >= lo && e.ptr < hi;
-        }), vec.end());
-    }
-    auto it_t = soa_repack_tied_table().find(device);
-    if (it_t != soa_repack_tied_table().end()) {
-        for (auto s = it_t->second.begin(); s != it_t->second.end(); ) {
-            if (*s >= lo && *s < hi) {
-                s = it_t->second.erase(s);
-            } else {
-                ++s;
+    bool removed_any = false;
+    {
+        std::lock_guard<std::mutex> lk(soa_repack_mutex());
+        auto it = soa_repack_table().find(device);
+        if (it != soa_repack_table().end()) {
+            auto & vec = it->second;
+            const size_t before = vec.size();
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
+                return e.ptr >= lo && e.ptr < hi;
+            }), vec.end());
+            const size_t removed = before - vec.size();
+            if (removed > 0) {
+                soa_repack_total_entries().fetch_sub((uint32_t) removed, std::memory_order_release);
+                removed_any = true;
             }
         }
+        auto it_t = soa_repack_tied_table().find(device);
+        if (it_t != soa_repack_tied_table().end()) {
+            for (auto s = it_t->second.begin(); s != it_t->second.end(); ) {
+                if (*s >= lo && *s < hi) {
+                    s = it_t->second.erase(s);
+                } else {
+                    ++s;
+                }
+            }
+        }
+    }
+    if (removed_any) {
+        soa_repack_cv().notify_all();
     }
 }
 
 static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
-    if (src0->type == GGML_TYPE_Q8_0 || soa_repack_is_repacked(ctx.device, src0->data)) {
+    if (src0->type == GGML_TYPE_Q8_0) {
         return;
     }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
-    GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
+    const uintptr_t p    = (uintptr_t) src0->data;
     const int nu         = (int) (src0->ne[0] / QK_K);
     const int tiles      = (int) (src0->ne[1] / 16);
     const size_t t_bytes = (size_t) nu * soa_rp_tile_bytes(src0->type);
     const size_t nbytes  = (size_t) tiles * t_bytes;
+    GGML_ASSERT(t_bytes > 0 && nbytes == ggml_nbytes(src0));
+
+    // Atomically check/claim in-flight repack ownership so concurrent contexts sharing the same
+    // weights wait for the single in-place repack + cudaStreamSynchronize to complete, while
+    // releasing the global mutex before GPU execution and stream synchronization to avoid deadlocks.
+    {
+        std::unique_lock<std::mutex> lk(soa_repack_mutex());
+        auto & vec = soa_repack_table()[ctx.device];
+        for (;;) {
+            const soa_repack_entry * found = nullptr;
+            for (const auto & e : vec) {
+                if (e.ptr == p) {
+                    found = &e;
+                    break;
+                }
+                // Guard against partial address overlap with another repacked weight.
+                GGML_ASSERT(!(p < e.ptr + e.nbytes && e.ptr < p + nbytes));
+            }
+            if (found != nullptr) {
+                if (found->ready) {
+                    GGML_ASSERT(found->nbytes == nbytes && found->type == src0->type);
+                    return;
+                }
+                soa_repack_cv().wait(lk);
+                continue;
+            }
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+            GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
+            vec.push_back({ p, nbytes, src0->type, /*ready=*/false });
+            soa_repack_total_entries().fetch_add(1, std::memory_order_release);
+            break;
+        }
+    }
+
+    // Roll back the in-flight entry if an unexpected exception unwinds before commit.
+    struct rollback_guard {
+        int device;
+        uintptr_t ptr;
+        bool committed = false;
+        ~rollback_guard() {
+            if (!committed) {
+                {
+                    std::lock_guard<std::mutex> lk(soa_repack_mutex());
+                    auto it = soa_repack_table().find(device);
+                    if (it != soa_repack_table().end()) {
+                        auto & vec = it->second;
+                        const size_t before = vec.size();
+                        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
+                            return e.ptr == ptr && !e.ready;
+                        }), vec.end());
+                        const size_t removed = before - vec.size();
+                        if (removed > 0) {
+                            soa_repack_total_entries().fetch_sub((uint32_t) removed, std::memory_order_release);
+                        }
+                    }
+                }
+                soa_repack_cv().notify_all();
+            }
+        }
+    } guard{ ctx.device, p, false };
+
     // Chunked <= 16 MiB in-place repack: each 16-row tile slice occupies the exact same contiguous byte range
     // before and after repacking, so even a 717 MiB IQ4_XS output.weight adds 0 MiB peak VRAM!
     const int chunk_tiles = std::max(1, std::min(tiles, (int) ((16 * 1024 * 1024) / std::max<size_t>(1, t_bytes))));
@@ -2861,14 +2977,24 @@ static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
             case GGML_TYPE_IQ2_XXS: soa_repack_tile_kernel<GGML_TYPE_IQ2_XXS><<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
             case GGML_TYPE_IQ1_S:   soa_repack_tile_kernel<GGML_TYPE_IQ1_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
             case GGML_TYPE_IQ1_M:   soa_repack_tile_kernel<GGML_TYPE_IQ1_M>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            default: return;
+            default: GGML_ABORT("unsupported type for soa_repack_ensure");
         }
         CUDA_CHECK(cudaMemcpyAsync(dst_chunk, scratch.get(), (size_t) nt * t_bytes, cudaMemcpyDeviceToDevice, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    std::lock_guard<std::mutex> lk(soa_repack_mutex());
-    soa_repack_table()[ctx.device].push_back({ (uintptr_t) src0->data, nbytes, src0->type });
+    {
+        std::lock_guard<std::mutex> lk(soa_repack_mutex());
+        auto & vec = soa_repack_table()[ctx.device];
+        for (auto & e : vec) {
+            if (e.ptr == p) {
+                e.ready = true;
+                break;
+            }
+        }
+        guard.committed = true;
+    }
+    soa_repack_cv().notify_all();
 }
 
 // ============================================================================
@@ -3502,6 +3628,32 @@ static bool soa_q8_0_p2_supported(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
 }
 
+static bool soa_repack_tensor_elem_aligned(const ggml_tensor * t) {
+    const size_t ts = ggml_type_size(t->type);
+    return ts > 0 &&
+           t->nb[0] == ts &&
+           ((uintptr_t) t->data % ts) == 0 &&
+           (t->nb[1] % ts) == 0 &&
+           (t->nb[2] % ts) == 0 &&
+           (t->nb[3] % ts) == 0;
+}
+
+static bool soa_repack_can_execute_repacked(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+        return false;
+    }
+    if (!src0 || !src1 || !dst || src1->ne[1] < 1) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16 && src1->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16 && dst->type != GGML_TYPE_F16) {
+        return false;
+    }
+    return soa_repack_tensor_elem_aligned(src1) && soa_repack_tensor_elem_aligned(dst);
+}
+
 bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
     if (!soa_repack_eligible(src0, cc) || ggml_get_src_scale(dst, 0) != nullptr) {
         return false;
@@ -3517,6 +3669,16 @@ bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor
         return false;
     }
     return ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
+}
+
+bool ggml_cuda_should_use_soa_repack_for_device(const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    // Once a weight has been repacked in-place on this device, its physical bytes are in Lane-SOA layout.
+    // Route all compatible MUL_MATs (including unaligned activations/outputs, F16 inputs, and scaled matmuls
+    // whose scale is applied by ggml_cuda_op_mul_mat_scale) through soa-repack so raw kernels never misread it.
+    if (soa_repack_is_repacked_exact(device, src0)) {
+        return soa_repack_can_execute_repacked(src0, src1, dst, cc);
+    }
+    return ggml_cuda_should_use_soa_repack(src0, src1, dst, cc);
 }
 
 bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
@@ -3562,29 +3724,121 @@ void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return;
     }
-    // Record any tensor read by GET_ROWS so tied embeddings are never repacked in-place.
-    {
+    // Pass 1: Record any tensor read by non-SoA ops (GET_ROWS, CPY, MUL_MAT_ID, etc.) or accessed via
+    // a VIEW as MUL_MAT src0 so tied/shared weights are never repacked in-place if a raw consumer exists.
+    // Fail closed if a raw non-SoA consumer attempts to read a weight that was already repacked in-place.
+    auto mark_raw_consumer = [&](const ggml_tensor * t) {
+        if (!t || !t->data) {
+            return;
+        }
+        const ggml_tensor * base = t;
+        while (base->view_src != nullptr) {
+            base = base->view_src;
+        }
+        if (!base->data || soa_rp_unit_size(base->type) == 0) {
+            return;
+        }
+        GGML_ASSERT(!ggml_cuda_soa_repack_is_repacked_range(ctx.device, t->data, ggml_nbytes(t)));
         std::lock_guard<std::mutex> lk(soa_repack_mutex());
-        auto & tied = soa_repack_tied_table()[ctx.device];
-        for (int i = 0; i < cgraph->n_nodes; ++i) {
-            const ggml_tensor * node = cgraph->nodes[i];
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[0]->data) {
-                tied.insert((uintptr_t) node->src[0]->data);
+        soa_repack_tied_table()[ctx.device].insert((uintptr_t) base->data);
+    };
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT) {
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const bool is_iq4xs_part = src0 && src0->type == GGML_TYPE_IQ4_XS && ggml_get_op_params_i32(node, 2) != 0;
+            if (src0 && !ggml_is_empty(node) && !is_iq4xs_part) {
+                if (src0->view_src != nullptr || !soa_repack_can_execute_repacked(src0, src1, node, cc)) {
+                    mark_raw_consumer(src0);
+                }
+            }
+            // Any non-src0 quantized operand on MUL_MAT is read as raw layout.
+            for (int k = 1; k < GGML_MAX_SRC; ++k) {
+                if (node->src[k]) {
+                    mark_raw_consumer(node->src[k]);
+                }
+            }
+        } else if (node->op == GGML_OP_DFLASH2_LATTICE) {
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (k != 5 && node->src[k]) {
+                    mark_raw_consumer(node->src[k]);
+                }
+            }
+        } else {
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (node->src[k]) {
+                    mark_raw_consumer(node->src[k]);
+                }
             }
         }
     }
+
+    // Pass 2: Repack only weights whose nodes will actually execute via the SoA-repack path,
+    // using the exact same predicate as ggml_cuda_mul_mat / dflash2 so prepare_graph and dispatch never diverge.
     cudaStream_t stream = ctx.stream();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] &&
-                ggml_get_src_scale(node, 0) == nullptr &&
-                soa_repack_eligible(node->src[0], cc) &&
-                (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16)) {
-            soa_repack_ensure(ctx, node->src[0], stream);
+        if (node->op == GGML_OP_MUL_MAT && !ggml_is_empty(node) && node->src[0] && node->src[1]) {
+            const ggml_tensor * src0 = node->src[0];
+            if (src0->type == GGML_TYPE_IQ4_XS && ggml_get_op_params_i32(node, 2) != 0) {
+                continue; // partial LM-head handled by GGML_OP_DFLASH2_LATTICE
+            }
+            const bool bad_padding_clear = src0->buffer &&
+                ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                src0->view_src;
+            if (!bad_padding_clear &&
+                    ggml_cuda_should_use_soa_repack_for_device(ctx.device, src0, node->src[1], node, cc)) {
+                soa_repack_ensure(ctx, src0, stream);
+            }
         } else if (node->op == GGML_OP_DFLASH2_LATTICE && node->src[5] &&
-                soa_repack_eligible(node->src[5], cc)) {
+                (node->src[5]->type == GGML_TYPE_IQ4_XS || node->src[5]->type == GGML_TYPE_Q4_K) &&
+                ggml_cuda_soa_repack_is_active(node->src[5], cc)) {
             soa_repack_ensure(ctx, node->src[5], stream);
         }
+    }
+}
+
+static void soa_repack_write_f32_to_dst(
+        ggml_backend_cuda_context & ctx,
+        const float * src_f32,
+        ggml_tensor * d,
+        char * d_slice,
+        const int64_t nrows,
+        const int64_t ncols,
+        cudaStream_t stream) {
+    const size_t row_bytes = (size_t) nrows * d->nb[0];
+    if (d->type == GGML_TYPE_F32) {
+        if (d->nb[1] == row_bytes) {
+            CUDA_CHECK(cudaMemcpyAsync(d_slice, src_f32, row_bytes * (size_t) ncols, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(d_slice, d->nb[1], src_f32, row_bytes, row_bytes, (size_t) ncols, cudaMemcpyDeviceToDevice, stream));
+        }
+    } else if (d->type == GGML_TYPE_BF16) {
+        const auto from_f32 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+        if (d->nb[1] == row_bytes) {
+            from_f32(src_f32, (nv_bfloat16 *) d_slice, nrows * ncols, stream);
+        } else {
+            ggml_cuda_pool_alloc<nv_bfloat16> tmp(ctx.pool(), (size_t) nrows * (size_t) ncols);
+            from_f32(src_f32, tmp.get(), nrows * ncols, stream);
+            CUDA_CHECK(cudaMemcpy2DAsync(d_slice, d->nb[1], tmp.get(), row_bytes, row_bytes, (size_t) ncols, cudaMemcpyDeviceToDevice, stream));
+        }
+    } else if (d->type == GGML_TYPE_F16) {
+        const auto from_f32 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+        if (d->nb[1] == row_bytes) {
+            from_f32(src_f32, (half *) d_slice, nrows * ncols, stream);
+        } else {
+            ggml_cuda_pool_alloc<half> tmp(ctx.pool(), (size_t) nrows * (size_t) ncols);
+            from_f32(src_f32, tmp.get(), nrows * ncols, stream);
+            CUDA_CHECK(cudaMemcpy2DAsync(d_slice, d->nb[1], tmp.get(), row_bytes, row_bytes, (size_t) ncols, cudaMemcpyDeviceToDevice, stream));
+        }
+    } else {
+        GGML_ABORT("unsupported dst type for soa_repack");
     }
 }
 
@@ -3618,31 +3872,72 @@ static void soa_repack_run_multi(
         src1_f32.alloc((size_t) ne10 * ne11);
     }
 
+    bool few_direct_dst = is_few;
+    if (is_few) {
+        for (int k = 0; k < n_mats; ++k) {
+            if (dsts[k]->type != GGML_TYPE_F32 && dsts[k]->type != GGML_TYPE_BF16) {
+                few_direct_dst = false;
+                break;
+            }
+        }
+    }
+
     for (int64_t i13 = 0; i13 < ne13; ++i13) {
         for (int64_t i12 = 0; i12 < ne12; ++i12) {
             const float * s1_ptr = nullptr;
             int64_t s1_stride    = 0;
+            bool s1_aligned_16   = true;
             if (src1->type == GGML_TYPE_F32) {
-                s1_ptr    = (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12);
-                s1_stride = (int64_t) (nb11 / sizeof(float));
+                const char * s1_slice = (const char *) src1->data + i13 * nb13 + i12 * nb12;
+                s1_ptr        = (const float *) s1_slice;
+                s1_stride     = (int64_t) (nb11 / sizeof(float));
+                s1_aligned_16 = (((uintptr_t) s1_slice % 16) == 0) && ((nb11 % 16) == 0);
             } else {
                 const auto to_f32 = ggml_get_to_fp32_nc_cuda(src1->type);
+                GGML_ASSERT(to_f32 != nullptr);
                 to_f32((const char *) src1->data + i13 * nb13 + i12 * nb12, src1_f32.get(),
                     ne10, ne11, 1, 1, nb11 / nb10, ne10 * ne11, ne10 * ne11, stream);
-                s1_ptr    = src1_f32.get();
-                s1_stride = ne10;
+                s1_ptr        = src1_f32.get();
+                s1_stride     = ne10;
+                s1_aligned_16 = true;
             }
 
-            u4_quantize_p2<<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
-                s1_ptr, s1_stride, lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
+            if (s1_aligned_16) {
+                u4_quantize_p2<true><<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
+                    s1_ptr, s1_stride, lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
+            } else {
+                u4_quantize_p2<false><<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
+                    s1_ptr, s1_stride, lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
+            }
 
             if (is_few) {
-                char * dst_ptrs[SOA_RP_MAX_BATCH];
-                for (int k = 0; k < n_mats; ++k) {
-                    dst_ptrs[k] = (char *) dsts[k]->data + i13 * dsts[k]->nb[3] + i12 * dsts[k]->nb[2];
+                if (few_direct_dst) {
+                    char * dst_ptrs[SOA_RP_MAX_BATCH];
+                    for (int k = 0; k < n_mats; ++k) {
+                        dst_ptrs[k] = (char *) dsts[k]->data + i13 * dsts[k]->nb[3] + i12 * dsts[k]->nb[2];
+                    }
+                    launch_soa_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
+                        act_q.get(), act_s.get(), lora_b, lora_scale, ncol, ncg_tot, stream);
+                } else {
+                    // Fallback for non-F32/BF16 dst (e.g. F16 dst reusing an already-repacked weight).
+                    for (int k = 0; k < n_mats; ++k) {
+                        const ggml_tensor * w = src0s[k];
+                        ggml_tensor       * d = dsts[k];
+                        const float * lb_k    = (k == 0) ? lora_b : nullptr;
+                        char * d_slice        = (char *) d->data + i13 * d->nb[3] + i12 * d->nb[2];
+                        ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * (size_t) ne11);
+                        ggml_tensor d_tmp = *d;
+                        d_tmp.type  = GGML_TYPE_F32;
+                        d_tmp.nb[0] = sizeof(float);
+                        d_tmp.nb[1] = (size_t) w->ne[1] * sizeof(float);
+                        d_tmp.data  = dst_f32.get();
+                        ggml_tensor * d_tmp_ptr = &d_tmp;
+                        char * out_ptr = (char *) dst_f32.get();
+                        launch_soa_repack_decode_batch(ctx, &w, &d_tmp_ptr, &out_ptr, 1,
+                            act_q.get(), act_s.get(), lb_k, lora_scale, ncol, ncg_tot, stream);
+                        soa_repack_write_f32_to_dst(ctx, dst_f32.get(), d, d_slice, w->ne[1], ne11, stream);
+                    }
                 }
-                launch_soa_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
-                    act_q.get(), act_s.get(), lora_b, lora_scale, ncol, ncg_tot, stream);
             } else {
                 for (int k = 0; k < n_mats; ++k) {
                     const ggml_tensor * w = src0s[k];
@@ -3650,17 +3945,17 @@ static void soa_repack_run_multi(
                     const float * lb_k    = (k == 0) ? lora_b : nullptr;
                     char * d_slice        = (char *) d->data + i13 * d->nb[3] + i12 * d->nb[2];
                     const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
+                    const bool d_aligned_f32 = (d->type == GGML_TYPE_F32) &&
+                        (((uintptr_t) d_slice % 16) == 0) && ((d->nb[1] % 16) == 0);
 
-                    if (d->type == GGML_TYPE_F32) {
+                    if (d_aligned_f32) {
                         launch_soa_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
                             (float *) d_slice, ncol, d_str, nsets, stream);
                     } else {
-                        ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * ne11);
+                        ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * (size_t) ne11);
                         launch_soa_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
                             dst_f32.get(), ncol, w->ne[1], nsets, stream);
-                        const auto from_f32 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
-                        GGML_ASSERT(d->type == GGML_TYPE_BF16);
-                        from_f32(dst_f32.get(), (nv_bfloat16 *) d_slice, w->ne[1] * ne11, stream);
+                        soa_repack_write_f32_to_dst(ctx, dst_f32.get(), d, d_slice, w->ne[1], ne11, stream);
                     }
                 }
             }
@@ -3746,6 +4041,8 @@ void ggml_cuda_swiglu_soa_repack(
 int  ggml_cuda_soa_repack_p2_ncg_total(int ncol) { GGML_UNUSED(ncol); return 0; }
 bool ggml_cuda_soa_repack_is_active(const ggml_tensor * src0, int cc) { GGML_UNUSED_VARS(src0, cc); return false; }
 bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
+bool ggml_cuda_should_use_soa_repack_for_device(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) { GGML_UNUSED_VARS(device, src0, src1, dst, cc); return false; }
+bool ggml_cuda_soa_repack_is_repacked_range(int device, const void * ptr, size_t nbytes) { GGML_UNUSED_VARS(device, ptr, nbytes); return false; }
 bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
 void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) { GGML_UNUSED_VARS(ctx, cgraph); }
 void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, int cc) { GGML_UNUSED_VARS(cgraph, cc); }

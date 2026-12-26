@@ -105,6 +105,9 @@ static __device__ __forceinline__ void u4_quant_p2_warp(
 }
 
 // Standalone quantizer: FP32 activations [ncol, nu*256] -> u4_act_p2_q + u4_act_p2_s (+ optional lora_a dot).
+// When aligned == true (hot path), x and stride must be 16-byte aligned for float4 loads.
+// When aligned == false, falls back to 4-byte scalar loads with zero extra scratch memory.
+template <bool aligned = true>
 static __global__ void __launch_bounds__(256) u4_quantize_p2(
         const float * __restrict__ x, const int64_t stride, const float * __restrict__ lora_a,
         u4_act_p2_q * __restrict__ aq, u4_act_p2_s * __restrict__ as,
@@ -118,8 +121,16 @@ static __global__ void __launch_bounds__(256) u4_quantize_p2(
     float v[8] = {};
     if (c < ncol) {
         const float * xp = x + (int64_t) c * stride + (int64_t) u * 256 + u4_offset(lane);
-        ((float4 *) v)[0] = *(const float4 *) xp;
-        ((float4 *) v)[1] = *(const float4 *) (xp + 32);
+        if constexpr (aligned) {
+            ((float4 *) v)[0] = *(const float4 *) xp;
+            ((float4 *) v)[1] = *(const float4 *) (xp + 32);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i]     = xp[i];
+                v[4 + i] = xp[32 + i];
+            }
+        }
     }
     const int64_t out_idx = (int64_t) u * ncg_total + cg;
     u4_quant_p2_warp(v, 1.0f, lora_a ? (lora_a + (int64_t) u * 256) : nullptr, aq[out_idx], as[out_idx], n, c < ncol);

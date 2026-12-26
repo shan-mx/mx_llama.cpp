@@ -500,6 +500,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // Therefore, in such cases use cuBLAS.
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // Zero-VRAM in-place Lane-SOA repacked path for quantized weights.
+    // Checked before F16/cuBLAS and other fallbacks so weights already repacked in-place on this device
+    // are never read by raw kernels (even for unaligned views, F16 inputs, or cross-graph scaled reuse).
+    if (!bad_padding_clear && !scale_fold &&
+            ggml_cuda_should_use_soa_repack_for_device(ctx.device, src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_soa_repack(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // Fail closed: no raw kernel (cuBLAS, MMQ, MMVQ, MMQ-few) may read a weight repacked in-place.
+    GGML_ASSERT(!ggml_cuda_soa_repack_is_repacked_range(ctx.device, src0->data, ggml_nbytes(src0)));
+
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
@@ -509,15 +525,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
     if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
         ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
-        return false;
-    }
-
-    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-
-    // Zero-VRAM in-place Lane-SOA repacked path for quantized weights (handles all N >= 1 so repacked weights never fall back).
-    if (!scale_fold && ggml_cuda_should_use_soa_repack(src0, src1, dst, cc)) {
-        ggml_cuda_mul_mat_soa_repack(ctx, src0, src1, dst);
         return false;
     }
 
