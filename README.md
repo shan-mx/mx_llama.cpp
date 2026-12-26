@@ -1,108 +1,99 @@
-# llama.cpp
+# llama.cpp-4090
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+An RTX 4090 (`sm_89`, 24 GB VRAM) specialized fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), rebuilt cleanly from upstream (`525dba565`) with every optimization stacked as an atomic, empirically verified commit.
 
-<div align="center">
+> **Scope:** Pure `sm_89` CUDA kernel & serving optimizations targeting single RTX 4090 24 GB deployments — focused on **Muse Glimmer 1.5 30B + DFlash-2** with **[ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** non-uniform mixed-precision weights (`IQ3_S`, `IQ3_XXS`, etc.) and Unsloth `dflash-Muse-Glimmer-1.5-30B-Q4_K_M` drafters. Zero `Q4_U` / `bf16.cu` / RTX 3090 legacy code. All other models run through standard upstream `llama.cpp`.
 
-<b>LLM inference in C/C++</b>
+## Architecture Highlights
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+- **Zero-VRAM In-Place Lane-SOA Repacking for All 11 GSQ-RCO Quant Types (`gsq-repack.cu` + `sm89-p2.cuh`)**:
+  - Chunked (`<= 16 MiB` scratch) in-place GPU repacking (exact byte count per `16×256` tile, prepared before CUDA Graph capture, evicted on buffer free, tied-embedding safe) covering **11 quant types**: `IQ3_S`, `IQ3_XXS`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, plus native exact-int8 `IQ1_S` & `IQ1_M` (`8*(grid - 1 ± 0.125) ∈ {-9,-7,-1,+1,+7,+9}` — zero `C_ones`/`dp4a` overhead).
+  - Handles **both** the non-uniform GSQ-RCO target model **and** the Unsloth `Q4_K_M` DFlash-2 draft model natively through one unified `sm_89` INT8-MMA (`m16n8k32.s8.s8`) activation format (`u4_act_p2_q`/`u4_act_p2_s`) — eliminating `Q4_U` and `bf16.cu` completely.
+  - Zero-repack `Q8_0` `p2` Split-K (`ne01 <= 512, N <= 32`) for thin Attention K/V projections so Attention norm + Q/K/V/Gate fuse in a single pass.
+- **Single-Launch Multi-Matrix Batched Decode (`gsq_rp_mats`, up to 12 siblings)**:
+  - Packs homogeneous-type sibling matmuls sharing quantized `p2` activations (`ffn_gate + ffn_up`, `attn_q + attn_gate`, draft `attn_q/k/v`, and 10-way DFlash-2 injection `attn_k/v`) into `__grid_constant__ gsq_rp_mats` for one single kernel launch, saturating all 128 RTX 4090 SMs with zero extra live registers across the inner MMA loop.
+- **Full-Chain Fusion & Zero-Stack Partial LM-Head Shortlist**:
+  - `smallops_norm_add_norm_p2` → batched Q/K/V/Gate & FFN gate/up; `smallops_attn_combine_p2` → `attn_output` + Rank-1 LoRA epilogue; `gsq_swiglu_quantize_p2` → `ffn_down` + Rank-1 LoRA epilogue.
+  - Repacked `IQ4_XS` `output.weight` + zero-stack (`STACK: 0`, 12 warps/SM) partial LM-Head shortlist kernel (`gsq_repack_iq4_xs_part_kernel`) + GPU Top-K logit extraction (`smallops-topk.cu`) + 2D DFlash-2 lattice D2H copy.
+- **RTX 4090 Long-Context & Serving Stack**:
+  - Mask-free `q8_0` FlashAttention (`smallops-fattn.cuh`) with empty-block skip, `sm_89` 128-SM head splitting, and stepped KV padding for CUDA Graph stability (`GLIMMER_MASK_FREE=1`, `GLIMMER_KV_PAD=1`).
+  - DFlash-2 tree speculation (`spec-tree.cpp` + fitted tree model + suffix matching) with parallel draft trees (`--spec-draft-n-parallel 2`) and load-time `BF16 → Q8_0` compression of DFlash-2 `conv_proj`.
+  - SWA-aware shared system-prompt cache (`GLIMMER_CHAT_CACHE`) and Direct I/O model loading (`--load-mode dio`).
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+## Benchmarks (Single RTX 4090 24 GB, CUDA 13.5, 512K `q8_0` KV)
 
-</div>
+All measurements taken warm-state on a single RTX 4090 24 GB (`sm_89`, active GDDR6X clock 11,501 MHz), CUDA 13.5, **512K `q8_0` unified KV cache**, `-np 2`, Unsloth `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, Rank-1 LoRA (`scale=1.1`), and `mmproj`:
 
-## Description
+### Production Summary (`IQ3_S` & `IQ3_XXS`)
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+| Model / Build | G5 Greedy | T5 Temp=1.0 | Burst (500 tok) | 12.9K PP | 27.5K PP / TG (Needles) | 98K PP / TG (Needles) | 2-Slot `-np 2` | Peak VRAM (512K) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Pure Upstream `525dba565`** (`IQ3_S`, Linear DFlash-2) | 123.5 tok/s (`32.50 ms`) | 116.4 tok/s (`32.47 ms`) | 363.8 tok/s | 3,154 tok/s | 3,109 / 211.0 (`3/3`) | 2,686 / 86.6 (`2/2`) | 125.2 tok/s | 20,798 MiB |
+| **`llama.cpp-4090` (`IQ3_S`)** | **305.0 tok/s (`17.36 ms`)** | **281.4 tok/s (`17.34 ms`)** | **843.7 tok/s (`17.43 ms`)** | **4,623 tok/s** | **4,509 / 509.3 (`3/3`)** | **3,784 / 203.9 (`2/2`)** | **275.3 tok/s** | **19,468 MiB** |
+| **`llama.cpp-4090` (`IQ3_XXS`)** | **338.3 tok/s (`16.78 ms`)** | **281.3 tok/s (`16.83 ms`)** | **945.5 tok/s (`18.24 ms`)** | **4,376 tok/s** | **4,323 / 518.5 (`3/3`)** | **3,669 / 206.4 (`2/2`)** | **281.0 tok/s** | **18,692 MiB** |
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+### Commit-by-Commit Ablation Ladder (`IQ3_S`, 512K `q8_0` KV, `-np 2`)
 
-## Quick start
+| Layer | Commit Summary | G5 (`tok/s` · `ms/step`) | T5 (`ms/step`) | Burst (`ms/step`) | 12.9K PP | Peak VRAM |
+|---|---|---:|---:|---:|---:|---:|
+| Base | Pure upstream `ggml-org/llama.cpp` (`525dba565`) | 123.5 (`32.50 ms`) | 32.47 ms | 363.8 tok/s | 3,154 | 20,798 MiB |
+| 1 | Zero-VRAM Lane-SOA repack + INT8-MMA decode/prefill (`gsq-repack.cu`) | 154.2 (`27.32 ms`) | 27.27 ms | 30.42 ms | 3,824 | 20,868 MiB |
+| 2 | Fused SwiGLU→`p2`, Rank-1 LoRA epilogue & sibling activation reuse | 165.8 (`26.09 ms`) | 25.98 ms | 28.37 ms | 4,086 | 20,850 MiB |
+| 3 | Mask-free `q8_0` FlashAttention + 128-SM split + stepped KV padding | 169.9 (`24.19 ms`) | 24.14 ms | 27.74 ms | 4,381 | 19,988 MiB |
+| 4 | DFlash-2 tree speculation + parallel draft trees | 248.4 (`21.81 ms`) | 21.70 ms | 24.82 ms | 4,482 | 20,042 MiB |
+| 5 | Zero-`Q4_U` DFlash-2 kernels + `Q8_0 conv_proj` + `IQ4_XS` shortlist | 259.8 (`20.95 ms`) | 20.75 ms | 24.47 ms | 4,389 | 19,860 MiB |
+| 6 | `smallops` full-chain fusion + GPU Top-K + 2D lattice D2H copy | 291.7 (`18.18 ms`) | 18.35 ms | 19.33 ms | 4,487 | 19,832 MiB |
+| 7 | Chunked `IQ4_XS` `output.weight` repack + repacked partial LM-Head | 290.6 (`18.44 ms`) | 18.01 ms | 18.84 ms | 4,620 | 19,748 MiB |
+| 8 | Native exact-int8 Lane-SOA `IQ1_S` / `IQ1_M` kernels | 300.4 (`17.35 ms`) | 17.39 ms | 18.62 ms | 4,534 | 19,452 MiB |
+| 9 | Single-launch multi-matrix batched decode (`gsq_rp_mats`, up to 12) + `STACK:0` | **305.0 (`17.36 ms`)** | **17.34 ms** | **17.43 ms** | **4,623** | **19,468 MiB** |
 
-A few options to get `llama.cpp` installed on your machine:
+*(Multi-session SWA prompt cache `GLIMMER_CHAT_CACHE=1` vs `0` on alternating 2-chat turns sharing a 6.4K system prompt: switch recomputed tokens `5,479 → 3,136` (**-42.8%**), switch TTFT `1,923 → 1,240 ms` (**-35.5%**). Rejected after A/B: `grow_128k`, `GLIMMER_Q8_ATTN` 1,000-line dormant kernels, and `Q4_K` sub-block `bsum`.)*
+
+### Verification
+
+- `test-backend-ops` `MUL_MAT` (CUDA graphs enabled, `GLIMMER_GSQ_REPACK_ANY=1`) across all **11** repacked quant types (`iq3_s`, `iq3_xxs`, `q3_K`, `iq4_xs`, `q4_K`, `q2_K`, `iq2_s`, `iq2_xs`, `iq2_xxs`, `iq1_s`, `iq1_m`): **874 / 874 PASS**
+- `test-tree`: **PASS** (`worst nmse = 3.93e-13`, `argmax diffs = 0`, `graphs reused = 199`)
+- `test-tree-sampling`: **PASS** (`chi2 = 131.4 / 124`, `z = 0.47`, `outside = 0`)
+- Long-context needle retrieval: **3/3** at 27.5K and **2/2** at 98K on both `IQ3_S` and `IQ3_XXS`
+
+## Quick Start
+
+### Option 1: Prebuilt Binaries (GitHub Releases)
+
+Download the latest `llama.cpp-4090-*-linux-x64-sm89-cu13.5.tar.gz` from [Releases](https://github.com/shan-mx/llama.cpp-4090/releases), extract, and run:
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+LD_LIBRARY_PATH=. \
+SPEC_TREE_N=32 SPEC_TREE_GROW=0.01,0.03,0.06 \
+GLIMMER_MASK_FREE=1 GLIMMER_KV_PAD=1 GLIMMER_GSQ_REPACK_LMHEAD=1 \
+./llama-server \
+  -m /path/to/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+  --model-draft /path/to/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 15 \
+  --spec-draft-n-parallel 2 --spec-busy-max 2 \
+  -ngl 999 -ngld 999 -fa on -np 2 --kv-unified -c 524288 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --temp 1.0 --top-p 0.95 --top-k 64 --jinja \
+  --load-mode dio --fit off --no-warmup \
+  -b 2048 -ub 1024
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+### Option 2: Build from Source (CUDA 13.x, `sm_89`)
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+git clone --depth 1 https://github.com/shan-mx/llama.cpp-4090.git
+cd llama.cpp-4090
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=89 \
+  -DGGML_CUDA_FA_QUANTS="f16-f16;bf16-bf16;q8_0-q8_0;q4_1-q4_1;q4_0-q4_0" \
+  -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF
+cmake --build build -j --target llama-server llama-bench test-backend-ops test-tree test-tree-sampling
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+## Credits
 
-## Documentation
-
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server and client, used by `llama-server`, `llama-cli` and model downloading - MIT License
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT License
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain or MIT-0
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++, used by `llama-server`, `llama service` and the multimodal subsystem - Public domain
-- [Cyan4973/xxHash](https://github.com/Cyan4973/xxHash) - Fast non-cryptographic hash algorithm, used by `llama-gguf-hash` - BSD 2-Clause License
-- [clibs/sha1](https://github.com/clibs/sha1) - SHA-1 implementation in C, used by `llama-gguf-hash` - Public domain
-- [jb55/sha256.c](https://github.com/jb55/sha256.c) - SHA-256 implementation in C, used by `llama-server`, multimodal subsystem and `llama-gguf-hash` - Public domain
-- [jb55/rotate-bits.h](https://github.com/jb55/rotate-bits.h) - Single-header bit rotation helpers, used by `sha256.c` - MIT License
-- [google/shaderc](https://github.com/google/shaderc) - Shader compilation library, used by Vulkan backend - Apache 2.0 License
+- Upstream inference engine: [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT)
+- DFlash-2 tree speculation, `smallops`, GPU Top-K & SWA serving concepts: [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) (MIT)
+- Non-uniform mixed-precision GGUF quantizations: [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
