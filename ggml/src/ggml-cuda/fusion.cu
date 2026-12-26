@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "gsq-repack.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -185,6 +186,11 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
+    // do not let raw MMVQ read in-place repacked GSQ-RCO weights
+    if (tensor->op == GGML_OP_MUL_MAT && ggml_cuda_gsq_repack_is_active(src0, cc)) {
+        return false;
+    }
+
     return use_mul_mat_vec_q;
 }
 
@@ -245,6 +251,11 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
+    const int           cc   = ggml_cuda_info().devices[device].cc;
+
+    if (up->op == GGML_OP_MUL_MAT && (ggml_cuda_gsq_repack_is_active(x_up, cc) || ggml_cuda_gsq_repack_is_active(gate->src[0], cc))) {
+        return false;
+    }
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
@@ -2131,8 +2142,9 @@ static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const gg
             node->ne[0] != src0->ne[1] || node->ne[1] != src1->ne[1] || node->ne[0] > INT32_MAX / MMVQ_MAX_GROUP_SIZE) {
         return false;
     }
-    // the order of ggml_cuda_mul_mat for a quantized weight: few-row MMQ, then MMVQ
-    return ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
+    // the order of ggml_cuda_mul_mat for a quantized weight: gsq_repack, few-row MMQ, then MMVQ
+    return !ggml_cuda_gsq_repack_is_active(src0, cc) &&
+        ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
 }
 
 // consecutive MUL_MATs on one src1 in the MMVQ path: src1 is quantized once, the MUL_MATs of each weight type run in one launch
