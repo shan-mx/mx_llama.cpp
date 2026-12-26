@@ -641,6 +641,15 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 // server_prompt_cache
 //
 
+// keep_shared: a prompt that loses more tokens than this is saved before its slot is used for something else
+static constexpr int N_SPLIT_KEEP = 512;
+
+// keep_shared: a split before the first answer or before the last user message is another chat (or a branch), it can
+// come back. a later split is the same chat without its old thinking: a copy for every message would fill the cache
+static bool is_other_chat(const server_prompt & prompt, int n_common) {
+    return prompt.n_first < 0 || n_common < std::max(prompt.n_first, prompt.last_user_pos);
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -761,7 +770,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    // keep_shared ranks by the tokens that can really be reused: past a split only a checkpoint helps
+    lcp = is_empty ? 0 : keep_shared ? prompt.get_shareable_prefix(tokens_new, true) : prompt.tokens.get_common_prefix(tokens_new);
 
     f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
     float f_sim_best = float(lcp) / tokens_new.size();
@@ -777,14 +787,15 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int lcp_cur = keep_shared ? it->prompt.get_shareable_prefix(tokens_new, true) : it->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        // keep_shared: a restore takes about as long as reading 128 tokens
+        if (keep_shared ? lcp_cur > lcp + 128 : is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -811,18 +822,24 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+    // the caller passes ctx_dft only if the slot can draft: target and draft states restore atomically
+    const bool slot_can_draft = ctx_dft != nullptr;
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    bool from_disk = false;
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+        // keep_shared: the file is chosen by common tokens, only its checkpoints tell what can be reused
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best) &&
+                (!keep_shared || state.prompt.get_shareable_prefix(tokens_new, true) > lcp_best + 128)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
+            from_disk = true;
         }
     }
 
@@ -833,10 +850,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int64_t t_start = ggml_time_us();
 
         const bool has_draft_state = !it_best->data.drft.empty();
-        if (has_draft_state != (ctx_dft != nullptr)) {
+        if (has_draft_state != slot_can_draft) {
             SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
             states.erase(it_best);
-            return true;
+            return false;
+        }
+
+        if (slot_can_draft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         }
 
         {
@@ -860,6 +881,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 if (n != size) {
                     SRV_WRN("failed to restore state with size %zu\n", size);
 
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+                    states.erase(it_best);
                     return false;
                 }
             }
@@ -872,9 +895,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
+        // keep_shared: the new prompt splits from this one early (another chat with the same system prompt),
+        // so keep the entry, its own chat will need the rest. a file on disk stays there anyway
+        const int n_common = (int) it_best->prompt.tokens.get_common_prefix(tokens_new);
+        const int n_split  = it_best->prompt.n_tokens() - n_common;
+        if (keep_shared && !from_disk && n_split > N_SPLIT_KEEP && is_other_chat(it_best->prompt, n_common)) {
+            SRV_TRC(" - keeping the cached prompt, %d tokens are not shared\n", n_split);
+            prompt = it_best->prompt.clone();
+            states.splice(states.end(), states, it_best);
+        } else {
+            prompt = std::move(it_best->prompt);
+            states.erase(it_best);
+        }
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -1036,7 +1068,10 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // keep_shared: count tokens, a long shared system prompt hides the loss of a whole chat from f_keep
+            const int n_common = (int) ret->prompt->tokens.get_common_prefix(task.tokens);
+            const int n_lost   = ret->prompt->n_tokens() - n_common;
+            if (f_keep < 0.5f || (keep_shared && n_lost > N_SPLIT_KEEP && is_other_chat(*ret->prompt, n_common))) {
                 update_cache = true;
             }
         }

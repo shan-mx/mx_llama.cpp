@@ -35,12 +35,15 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
+    // tokens before the first answer: the system prompt and the first message, -1 if not known
+    int32_t n_first = -1;
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        n_first = -1;
     }
 
     int n_tokens() const {
@@ -54,6 +57,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            n_first,
         };
     }
 
@@ -185,6 +189,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // keep chats that share a system prompt, see GLIMMER_CHAT_CACHE in server-context.cpp
+    bool keep_shared = false;
+
     size_t size() const;
 
     size_t n_tokens() const;
@@ -266,6 +273,9 @@ struct server_slot_sched {
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
+
+    // same as server_prompt_cache::keep_shared
+    bool keep_shared = false;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
