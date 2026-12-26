@@ -23,8 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ["86", "89", "120"]
-    if: github.event_name != 'workflow_dispatch' || inputs.cuda_arch == 'all' || inputs.cuda_arch == matrix.arch
+        arch: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.cuda_arch != 'all' && format('["{0}"]', inputs.cuda_arch) || '["86", "89", "120"]') }}
 
     steps:
       - name: Checkout repository
