@@ -1,5 +1,7 @@
 #include "smallops.cuh"
 #include "fusion.cuh"
+#include "gsq-repack.cuh"
+#include "sm89-p2.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "smallops-fattn.cuh"
@@ -254,6 +256,209 @@ static bool so_match_attn(const ggml_cgraph * cgraph, const int i, so_attn & m) 
     return true;
 }
 
+// Plan for repacked GSQ-RCO matmuls (+ optional Rank-1 LoRA) immediately reading x from smallops_norm_add_norm_p2 / smallops_attn_combine_p2.
+struct so_gsq_plan {
+    const ggml_tensor * x       = nullptr;
+    const ggml_tensor * src0[8] = {};
+    ggml_tensor       * dst [8] = {};
+    int                 n_mats  = 0;
+    int                 n_reads = 0;
+    int                 nu      = 0;
+    int                 ncol    = 0;
+    int                 last    = -1;
+    const float       * lora_a  = nullptr;
+    const float       * lora_b  = nullptr;
+    float               lora_scale = 0.0f;
+};
+
+static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const ggml_tensor * x, const int cc, so_gsq_plan & plan) {
+    const int j = so_next(cgraph, last + 1);
+    if (j == cgraph->n_nodes || (x->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    ggml_tensor * mm = cgraph->nodes[j];
+    if (mm->op != GGML_OP_MUL_MAT || ggml_is_empty(mm) || ggml_get_src_scale(mm, 0) != nullptr ||
+            ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(mm, 2) != 0) {
+        return false;
+    }
+    const ggml_tensor * x_mm = mm->src[1];
+    if (so_matcher::root(x_mm) != x || x_mm->data != x->data || !ggml_is_contiguous(x_mm) ||
+            x_mm->type != GGML_TYPE_F32 || x_mm->ne[2] != 1 || x_mm->ne[3] != 1 ||
+            !ggml_cuda_gsq_repack_prequant_supported(mm->src[0], x_mm, mm, cc)) {
+        return false;
+    }
+
+    plan.x    = x_mm;
+    plan.nu   = (int) (x_mm->ne[0] / QK_K);
+    plan.ncol = (int) x_mm->ne[1];
+
+    bool matched = false;
+    if (ggml_cuda_should_use_gsq_repack(mm->src[0], x_mm, mm, cc) && j + 4 < cgraph->n_nodes) {
+        const ggml_op ops_lora[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
+        const int out_lora = j + 4;
+        if (ggml_can_fuse_subgraph(cgraph, j, 5, ops_lora, &out_lora, 1)) {
+            ggml_tensor * ax    = cgraph->nodes[j + 1];
+            ggml_tensor * bax   = cgraph->nodes[j + 2];
+            ggml_tensor * scale = cgraph->nodes[j + 3];
+            ggml_tensor * add   = cgraph->nodes[j + 4];
+            if (((add->src[0] == mm && add->src[1] == scale) || (add->src[1] == mm && add->src[0] == scale)) &&
+                    scale->src[0] == bax && bax->src[1] == ax && ax->src[1] == x_mm &&
+                    ggml_get_op_params_f32(scale, 1) == 0.0f &&
+                    ggml_are_same_shape(add, mm) && ggml_is_contiguous(add) && add->type == GGML_TYPE_F32 &&
+                    ax->src[0]->type == GGML_TYPE_F32 && ax->src[0]->ne[1] == 1 && ggml_is_contiguous(ax->src[0]) &&
+                    bax->src[0]->type == GGML_TYPE_F32 && bax->src[0]->ne[0] == 1 && ggml_is_contiguous(bax->src[0]) &&
+                    ggml_cuda_is_aligned(add, 16)) {
+                plan.src0[0]    = mm->src[0];
+                plan.dst[0]     = add;
+                plan.n_mats     = 1;
+                plan.n_reads    = 2;
+                plan.last       = out_lora;
+                plan.lora_a     = (const float *) ax->src[0]->data;
+                plan.lora_b     = (const float *) bax->src[0]->data;
+                plan.lora_scale = ggml_get_op_params_f32(scale, 0);
+                matched         = true;
+            }
+        }
+    }
+
+    if (!matched) {
+        int last_j = j;
+        for (int k = j; k < cgraph->n_nodes && plan.n_mats < 8; ++k) {
+            ggml_tensor * nk = cgraph->nodes[k];
+            if (ggml_cuda_is_view_or_noop(nk)) {
+                continue;
+            }
+            if (nk->op != GGML_OP_MUL_MAT || nk->src[1] != x_mm || ggml_is_empty(nk) ||
+                    ggml_get_src_scale(nk, 0) != nullptr || ggml_get_op_params_i32(nk, 1) != GGML_HINT_NONE ||
+                    ggml_get_op_params_i32(nk, 2) != 0 || nk->type != GGML_TYPE_F32 || !ggml_is_contiguous(nk) ||
+                    !ggml_cuda_gsq_repack_prequant_supported(nk->src[0], x_mm, nk, cc)) {
+                break;
+            }
+            bool overlap = false;
+            for (int m = 0; m < plan.n_mats; ++m) {
+                if (ggml_cuda_tensors_overlap(plan.dst[m], nk)) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (overlap) {
+                break;
+            }
+            plan.src0[plan.n_mats] = nk->src[0];
+            plan.dst [plan.n_mats] = nk;
+            plan.n_mats++;
+            last_j = k;
+        }
+        plan.n_reads = plan.n_mats;
+        plan.last    = last_j;
+    }
+
+    if (plan.n_mats == 0) {
+        return false;
+    }
+
+    int uses = 0;
+    for (int k = last; k < j; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (t == plan.x) {
+            uses = ggml_node_get_use_count(cgraph, k);
+        } else if (so_matcher::root(t, true) == x && ggml_node_get_use_count(cgraph, k) != 1) {
+            return false;
+        }
+    }
+    return uses == plan.n_reads;
+}
+
+static __device__ __forceinline__ float so_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFF, v, o);
+    }
+    return v;
+}
+
+// Direct sm_89 p2 activations written by fused norm_add_norm (zero FP32 m.out write, zero separate u4_quantize_p2).
+static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_p2(
+        const float * __restrict__ x, const float * __restrict__ w1,
+        const float * __restrict__ res, const float * __restrict__ w2,
+        float * __restrict__ sum,
+        u4_act_p2_q * __restrict__ aq, u4_act_p2_s * __restrict__ as,
+        const float eps1, const float eps2, const int nu, const int ncg_total, const int n_rows) {
+    const int lane = threadIdx.x, u = threadIdx.y, row = blockIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+    const int64_t row_off = (int64_t) row * nu * 256;
+    const int off = u * 256 + u4_offset(lane);
+    __shared__ float s_sum[2][32];
+
+    const auto scale = [&](const float (&v)[8], float * sh, const float eps) {
+        float t = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            t += v[i] * v[i];
+        }
+        t = so_warp_sum(t);
+        if (lane == 0) {
+            sh[u] = t;
+        }
+        __syncthreads();
+        return rsqrtf(so_warp_sum(lane < nu ? sh[lane] : 0.0f) / (nu * 256) + eps);
+    };
+    float a[8], r[8], f1[8], f2[8];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = off + 32 * k;
+        ((float4 *) a) [k] = *(const float4 *) (x   + row_off + i);
+        ((float4 *) r) [k] = *(const float4 *) (res + row_off + i);
+        ((float4 *) f1)[k] = *(const float4 *) (w1 + i);
+        ((float4 *) f2)[k] = *(const float4 *) (w2 + i);
+    }
+    const float s1 = scale(a, s_sum[0], eps1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a[i] = s1 * a[i] * f1[i] + r[i];
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        *(float4 *) (sum + row_off + off + 32 * k) = ((float4 *) a)[k];
+    }
+    const float s2 = scale(a, s_sum[1], eps2);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a[i] *= f2[i];
+    }
+    const int64_t out_idx = (int64_t) u * ncg_total + (row >> 3);
+    u4_quant_p2_warp(a, s2, nullptr, aq[out_idx], as[out_idx], row & 7, true);
+}
+
+// Direct sm_89 p2 activations (+ optional Rank-1 LoRA A dot) written by fused attn_combine (zero FP32 m.out write).
+__launch_bounds__(256, 1)
+static __global__ void smallops_attn_combine_p2(
+        const float4 * __restrict__ parts, const float2 * __restrict__ meta,
+        const float4 * __restrict__ gate, const float * __restrict__ lora_a,
+        u4_act_p2_q * __restrict__ aq, u4_act_p2_s * __restrict__ as,
+        const int n_rows, const int n_chunks, const int ncg_total) {
+    const int lane = threadIdx.x, warp = threadIdx.y, head0 = blockIdx.x * 8;
+    __shared__ float4 x[8][32];
+    if (head0 + warp < n_rows * 2 * SO_HEADS) {
+        float r[4];
+        so_combine<true>(parts, meta, gate, head0 + warp, n_rows * 2 * SO_HEADS, n_chunks, lane, r);
+        x[warp][lane] = make_float4(r[0], r[1], r[2], r[3]);
+    }
+    __syncthreads();
+    const int row = (head0 + 2 * warp) / (2 * SO_HEADS);
+    const int u   = ((head0 + 2 * warp) / 2) % SO_HEADS;
+    if (warp < 4 && row < n_rows) {
+        const float4 * y = x[2 * warp] + u4_offset(lane) / 4;
+        float v[8];
+        ((float4 *) v)[0] = y[0];
+        ((float4 *) v)[1] = y[8];
+        const int64_t out_idx = (int64_t) u * ncg_total + (row >> 3);
+        u4_quant_p2_warp(v, 1.0f, lora_a ? (lora_a + u * 256) : nullptr, aq[out_idx], as[out_idx], row & 7, true);
+    }
+}
+
 static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     so_qkv qkv;
     so_attn m;
@@ -350,6 +555,20 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
         }
     }
 
+    so_gsq_plan gplan;
+    if (m.gate && so_plan_gsq_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && gplan.nu == SO_HEADS) {
+        const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(gplan.ncol);
+        ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) gplan.nu * ncg_total);
+        ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) gplan.nu * ncg_total);
+        const ggml_cuda_kernel_launch_params params_c(dim3((n_heads + 7) / 8, 1, 1), dim3(32, 8, 1), 0, stream);
+        ggml_cuda_kernel_launch(smallops_attn_combine_p2, params_c,
+            (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, gplan.lora_a,
+            aq.get(), as.get(), n_rows, n_chunks, ncg_total);
+        ggml_cuda_mul_mat_gsq_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
+            aq.get(), as.get(), gplan.ncol, gplan.lora_b, gplan.lora_scale);
+        return gplan.last;
+    }
+
     const ggml_cuda_kernel_launch_params params_c(dim3((n_heads + 7) / 8, 1, 1), dim3(256, 1, 1), 0, stream);
     if (m.gate) {
         ggml_cuda_kernel_launch(smallops_attn_combine<true>,  params_c, (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, (float4 *) m.out->data, n_heads, n_chunks);
@@ -397,6 +616,19 @@ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
     so_norms m;
     if (!so_match_norms(cgraph, i, m)) {
         return 0;
+    }
+    so_gsq_plan gplan;
+    if (so_plan_gsq_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && !gplan.lora_a && gplan.nu <= 32) {
+        const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(gplan.ncol);
+        ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) gplan.nu * ncg_total);
+        ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) gplan.nu * ncg_total);
+        const ggml_cuda_kernel_launch_params params(dim3(gplan.ncol, 1, 1), dim3(32, gplan.nu, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(smallops_norm_add_norm_p2, params,
+            (const float *) m.x->data, (const float *) m.w1->data, (const float *) m.res->data, (const float *) m.w2->data,
+            (float *) m.sum->data, aq.get(), as.get(), m.eps1, m.eps2, gplan.nu, ncg_total, gplan.ncol);
+        ggml_cuda_mul_mat_gsq_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
+            aq.get(), as.get(), gplan.ncol, nullptr, 0.0f);
+        return gplan.last - i;
     }
     if (ggml_nrows(m.x) < 5) {
         return 0;
