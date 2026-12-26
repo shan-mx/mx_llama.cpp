@@ -2653,7 +2653,7 @@ struct gsq_rp_part_units {
 };
 
 template <int ncg>
-__launch_bounds__(4 * WARP_SIZE, 2)
+__launch_bounds__(4 * WARP_SIZE, ncg <= 3 ? 3 : 2)
 static __global__ void gsq_repack_iq4_xs_part_kernel(
         const char        * __restrict__ x,
         const u4_act_p2_q * __restrict__ act_q,
@@ -2662,7 +2662,7 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
         const d2_row      * __restrict__ rows,
         const float       * __restrict__ coef,
         d2_max            * __restrict__ maxima,
-        const gsq_rp_part_units pu,
+        const __grid_constant__ gsq_rp_part_units pu,
         const int nu, const int nrows_x, const int ncols_dst, const int ncg_total) {
 #if defined(TURING_MMA_AVAILABLE)
     constexpr int nwarps     = 4;
@@ -3064,7 +3064,7 @@ static bool gsq_q8_0_p2_supported(const ggml_tensor * src0, const ggml_tensor * 
 }
 
 bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (!gsq_repack_eligible(src0, cc)) {
+    if (!gsq_repack_eligible(src0, cc) || ggml_get_src_scale(dst, 0) != nullptr) {
         return false;
     }
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
