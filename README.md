@@ -2,13 +2,13 @@
 
 A high-throughput CUDA fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (based on `525dba565`), verified and benchmarked on **RTX 4090 (`sm_89`, 24 GB VRAM)** with prebuilt binaries and source builds for **NVIDIA Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`)**.
 
-This fork introduces **zero-VRAM in-place SoA weight repacking (`soa-repack`)** across **13 standard GGUF K-quant and IQ-quant types** (`IQ1_S`–`IQ4_XS` and `Q2_K`–`Q6_K`), full-chain operator fusion, and **DFlash-2 tree speculative decoding** — maximizing single-GPU decode speed and long-context capacity (up to native **1M context + Vision**) for **Muse Glimmer 1.5 30B** across community GGUF quantizations (Unsloth UD, Kaitchup `dondon`, ISTA-DASLab GSQ-RCO, Meta `INT4-Q4_K`, and standard `Q3_K`–`Q6_K`). Dense non-Muse models using supported GGUF quantizations also run through `soa-repack` automatically; all other models run through standard upstream `llama.cpp`.
+This fork introduces **in-place SoA weight repacking (`soa-repack`, zero additional weight storage)** across **13 standard GGUF K-quant and IQ-quant types** (`IQ1_S`–`IQ4_XS` and `Q2_K`–`Q6_K`), full-chain operator fusion, and **DFlash-2 tree speculative decoding** — maximizing single-GPU decode speed and long-context capacity (up to native **1M context + Vision**) for **Muse Glimmer 1.5 30B** across community GGUF quantizations (Unsloth UD, Kaitchup `dondon`, ISTA-DASLab GSQ-RCO, Meta `INT4-Q4_K`, and standard `Q3_K`–`Q6_K`). Dense non-Muse models using supported GGUF quantizations also run through `soa-repack` automatically; all other models run through standard upstream `llama.cpp`.
 
 ## Key Optimizations
 
-- **Zero-VRAM In-Place SoA Repacking (`soa-repack.cu` + `soa-p2.cuh`)**
-  - Repacks GGUF weights in-place on GPU before CUDA Graph capture into a warp/lane-aligned Structure-of-Arrays (SoA) layout for `m16n8k32.s8.s8` INT8 Tensor Core MMA using at most `16 MiB` of scratch memory (exact byte count per `16×256` tile, evicted on buffer free, tied-embedding safe).
-  - Supports **13 mixed-precision GGUF quant types** through one unified INT8-MMA activation format: `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q2_K`, `IQ3_XXS`, `IQ3_S`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K` — covering target models and `Q4_K_M` drafters on the same zero-SMEM register-pipelined fast path.
+- **In-Place SoA Repacking (`soa-repack.cu` + `soa-p2.cuh`, Zero Additional Weight Storage)**
+  - Repacks GGUF weights in-place on GPU before CUDA Graph capture into a warp/lane-aligned Structure-of-Arrays (SoA) layout for `m16n8k32.s8.s8` INT8 Tensor Core MMA using at most `16 MiB` of temporary scratch memory (exact byte count per `16×256` tile, evicted on buffer free, tied-embedding safe).
+  - Supports **13 mixed-precision GGUF quant types** through one unified INT8-MMA activation format: `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `Q2_K`, `IQ3_XXS`, `IQ3_S`, `Q3_K`, `IQ4_XS`, `Q4_K`, `Q5_K`, and `Q6_K` — covering target models and `Q4_K_M` drafters on the same register-pipelined fast path (streaming weights directly into registers without SMEM weight staging).
   - Native exact-int8 encoding for `IQ1_S` / `IQ1_M` and dynamic SM-aware zero-repack `Q8_0` Split-K decode (`ne01 <= 512, N <= 32`) for thin Attention K/V projections.
 - **Single-Launch Multi-Matrix Batched Decode (`soa_rp_mats`)**
   - Batches up to 12 homogeneous-type sibling projections sharing quantized activations (`ffn_gate + ffn_up`, `attn_q + attn_gate`, draft `attn_q/k/v`, and 10-way DFlash-2 injection `attn_k/v`) into a single CUDA kernel launch to saturate all GPU SMs.
@@ -22,7 +22,7 @@ This fork introduces **zero-VRAM in-place SoA weight repacking (`soa-repack`)** 
 ## Benchmarks
 
 All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`sm_89`, active GDDR6X clock 11,501 MHz), CUDA 13.5, with **pure official models** (no LoRA):
-- Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` / `IQ3_XXS.gguf`
+- Target: `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf` / `IQ3_XXS.gguf`, and `Muse-Glimmer-1.5-30B-dondon-Q3_K_S.gguf` (`-ot token_embd.weight=CPU`)
 - Vision projector: `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (1.6 GB)
 - Drafter: `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`
 - Serving setup: `-fa on -np 2 --kv-unified -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 --load-mode dio`
@@ -35,8 +35,9 @@ All numbers below are measured **warm-state** on a **single RTX 4090 24 GB** (`s
 | **`llama.cpp-4090`** (`IQ3_S`, Linear DFlash-2 — kernels & fusion) | 256.2 (`16.87 ms`) | 228.5 (`16.90 ms`) | 589.9 (`17.29 ms`) | 4,638 tok/s | 4,549 / 351.0 (`3/3`) | — | — | 18,892 MiB |
 | **`llama.cpp-4090`** (`IQ3_S`, Full Stack + Tree Spec) | **308.6 (`17.05 ms`)** | **273.9 (`16.86 ms`)** | **799.9 (`17.86 ms`)** | **4,628 tok/s** | **4,517 / 442.6 (`3/3`)** | **3,824 / 181.2 (`2/2`)** | **267.4 tok/s** | **18,946 MiB** |
 | **`llama.cpp-4090`** (`IQ3_XXS`, Full Stack + Tree Spec) | **291.9 (`16.65 ms`)** | **281.2 (`16.57 ms`)** | **779.4 (`17.34 ms`)** | **4,438 tok/s** | **4,362 / 428.4 (`3/3`)** | **3,725 / 181.7 (`2/2`)** | **260.0 tok/s** | **18,170 MiB** |
+| **`llama.cpp-4090`** (`dondon Q3_K_S`, Full Stack + Tree Spec) | **296.4 (`18.36 ms`)** | **251.9 (`17.13 ms`)** | **1,180.1 (`19.19 ms`)** | **4,606 tok/s** | **4,509 / 444.2 (`3/3`)** | **3,880 / 184.2 (`2/2`)** | **251.1 tok/s** | **21,796 MiB** |
 
-Compared to upstream `llama.cpp` (`525dba565`) on `IQ3_S` at 512K: **2.40×** `temp=0` decode (`128.7 → 308.6 tok/s`), **2.18×** `temp=1.0` decode (`125.5 → 273.9 tok/s`), **2.63×** code-edit decode, **2.22×** 98K decode (`81.7 → 181.2 tok/s`), **2.01×** 2-user concurrency, **+34%** prompt prefill, and **1.30 GiB lower peak VRAM**.
+Compared to upstream `llama.cpp` (`525dba565`) on `IQ3_S` at 512K: **2.40×** `temp=0` decode (`128.7 → 308.6 tok/s`), **2.18×** `temp=1.0` decode (`125.5 → 273.9 tok/s`), **2.63×** code-edit decode, **2.22×** 98K decode (`81.7 → 181.2 tok/s`), **2.01×** 2-user concurrency, **+34%** prompt prefill, and **1.30 GiB lower peak VRAM**. On the higher-fidelity mixed-precision **`dondon Q3_K_S`** (`IQ4_XS` / `IQ3_S` / `Q5_K` / `Q4_K` / `Q6_K`, 100% covered by `soa-repack`), stronger draft alignment lifts Code Edits to **1,180.1 tok/s** (`80%` draft acceptance, `mean_len = 22.6`) while keeping 98K decode at **184.2 tok/s** (`640K` fits comfortably on 24 GB with ~1.5 GiB free).
 
 ### Native 1M Context Highlight (`-c 1048576 -np 2`, `q8_0` Unified KV + `mmproj`)
 
@@ -58,7 +59,7 @@ Alternating multi-turn conversations (6.4K shared system prompt + ~1.2K tokens p
 - `test-backend-ops` `MUL_MAT` (CUDA Graphs enabled, `SOA_REPACK_ANY=1`) across all **13** repacked quant types (`iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `q2_K`, `iq3_xxs`, `iq3_s`, `q3_K`, `iq4_xs`, `q4_K`, `q5_K`, `q6_K`): **1,137 / 1,137 PASS**
 - `test-tree`: **PASS** (`worst nmse = 3.93e-13`, `argmax diffs = 0`, `graphs reused = 199`)
 - `test-tree-sampling`: **PASS** (`chi2 = 131.4 / 124`, `z = 0.47`, `outside = 0`)
-- Long-context needle retrieval: **3/3** at 27.5K and **2/2** at 98K on both `IQ3_S` and `IQ3_XXS` (at both 512K and 1M context)
+- Long-context needle retrieval: **3/3** at 27.5K and **2/2** at 98K on `IQ3_S`, `IQ3_XXS` (at both 512K and 1M context), and `dondon Q3_K_S` (512K)
 
 ## Quick Start
 
