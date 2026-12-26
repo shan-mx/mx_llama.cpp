@@ -1,6 +1,6 @@
 #pragma once
 
-// Lossless 2-plane FlashAttention directly on q8_0 KV cache for RTX 4090 (sm_89):
+// Lossless 2-plane FlashAttention directly on q8_0 KV cache (Ampere / Ada / Blackwell):
 // 2 K/V heads per row, 16 query heads per K/V head, head size 128.
 // Q is quantized into two signed INT8 planes (16-bit precision: 256*q_hi + q_lo) against stored INT8 K.
 // Supports both dense F16 masks and zero-VRAM packed compact (seq_id << 23 | pos) mask-free mode

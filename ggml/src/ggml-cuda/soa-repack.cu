@@ -7,7 +7,7 @@
 #include "mma.cuh"
 #include "quantize.cuh"
 #include "quantize-unpack.cuh"
-#include "sm89-p2.cuh"
+#include "soa-p2.cuh"
 #include "dflash2.cuh"
 #include "soa-repack.cuh"
 
@@ -3027,7 +3027,8 @@ static void launch_soa_q8_0_p2_decode(
     const int nu      = (int) (src0->ne[0] / QK_K);
     const int nrows_x = (int) src0->ne[1];
     const int ntiles  = nrows_x / SOA_RP_NROWS;
-    const int split_k = std::min(nu, std::max(1, 128 / std::max(1, ntiles)));
+    const int nsm     = std::max(1, ggml_cuda_info().devices[ctx.device].nsm);
+    const int split_k = std::min(nu, std::max(1, nsm / std::max(1, ntiles)));
     const char * x    = (const char *) src0->data;
     const int64_t sx  = (int64_t) src0->nb[1];
 

@@ -1,12 +1,12 @@
 // A block holds the 4 query heads of one K/V head (one warp each, 16 tokens = one MMA tile) and a part of the cache.
 // Both matmuls then use the same 32 cells in shared memory, loaded one step ahead. A second kernel adds up the parts
-// and (when fused with the following soa-repack wo matmul) quantizes directly into sm_89 p2 activations.
+// and (when fused with the following soa-repack wo matmul) quantizes directly into INT8-MMA p2 activations.
 
 #include "common-launch.cuh"
 #include "cp-async.cuh"
 #include "dflash2.cuh"
 #include "soa-repack.cuh"
-#include "sm89-p2.cuh"
+#include "soa-p2.cuh"
 
 #include <algorithm>
 
@@ -233,7 +233,7 @@ static __global__ void dflash2_attn_combine(const float4 * parts, const float2 *
     dst[(token*n_head + head)*DA_D + i] = o/s;
 }
 
-// Combine partial attention outputs AND quantize directly into sm_89 p2 activations for soa-repack wo matmul.
+// Combine partial attention outputs AND quantize directly into INT8-MMA p2 activations for soa-repack wo matmul.
 static __global__ void __launch_bounds__(256) dflash2_attn_combine_p2(
         const float4 * __restrict__ parts, const float2 * __restrict__ meta, float * __restrict__ dst,
         const int n_parts, const int n_head,

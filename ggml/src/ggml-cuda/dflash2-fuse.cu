@@ -1,11 +1,11 @@
-// Small operations between matmuls in DFlash2 draft layers, fused with each other and directly into sm_89 soa-repack p2 activations.
+// Small operations between matmuls in DFlash2 draft layers, fused with each other and directly into INT8-MMA soa-repack p2 activations.
 
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "dflash2.cuh"
 #include "fusion.cuh"
 #include "soa-repack.cuh"
-#include "sm89-p2.cuh"
+#include "soa-p2.cuh"
 
 #include <cstring>
 
@@ -92,7 +92,7 @@ static __global__ void __launch_bounds__(1024, 1) d2_conv_norm(
     }
 }
 
-// dst = conv(..) [+ res] AND quantize directly into sm_89 p2 activations for soa-repack matmul(s).
+// dst = conv(..) [+ res] AND quantize directly into INT8-MMA p2 activations for soa-repack matmul(s).
 template <bool is_res>
 static __global__ void __launch_bounds__(256) d2_conv_quantize_p2(
         const d2_conv a, float * __restrict__ dst,

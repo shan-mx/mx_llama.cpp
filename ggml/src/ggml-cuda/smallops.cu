@@ -1,7 +1,7 @@
 #include "smallops.cuh"
 #include "fusion.cuh"
 #include "soa-repack.cuh"
-#include "sm89-p2.cuh"
+#include "soa-p2.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "smallops-fattn.cuh"
@@ -377,7 +377,7 @@ static __device__ __forceinline__ float so_warp_sum(float v) {
     return v;
 }
 
-// Direct sm_89 p2 activations written by fused norm_add_norm (zero FP32 m.out write, zero separate u4_quantize_p2).
+// Direct SoA p2 activations written by fused norm_add_norm (zero FP32 m.out write, zero separate u4_quantize_p2).
 static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_p2(
         const float * __restrict__ x, const float * __restrict__ w1,
         const float * __restrict__ res, const float * __restrict__ w2,
@@ -432,7 +432,7 @@ static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_p2(
     u4_quant_p2_warp(a, s2, nullptr, aq[out_idx], as[out_idx], row & 7, true);
 }
 
-// Direct sm_89 p2 activations (+ optional Rank-1 LoRA A dot) written by fused attn_combine (zero FP32 m.out write).
+// Direct SoA p2 activations (+ optional Rank-1 LoRA A dot) written by fused attn_combine (zero FP32 m.out write).
 __launch_bounds__(256, 1)
 static __global__ void smallops_attn_combine_p2(
         const float4 * __restrict__ parts, const float2 * __restrict__ meta,
