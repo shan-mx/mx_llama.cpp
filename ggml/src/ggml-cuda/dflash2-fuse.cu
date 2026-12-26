@@ -1,10 +1,10 @@
-// Small operations between matmuls in DFlash2 draft layers, fused with each other and directly into sm_89 gsq-repack p2 activations.
+// Small operations between matmuls in DFlash2 draft layers, fused with each other and directly into sm_89 soa-repack p2 activations.
 
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "dflash2.cuh"
 #include "fusion.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 #include "sm89-p2.cuh"
 
 #include <cstring>
@@ -92,7 +92,7 @@ static __global__ void __launch_bounds__(1024, 1) d2_conv_norm(
     }
 }
 
-// dst = conv(..) [+ res] AND quantize directly into sm_89 p2 activations for gsq-repack matmul(s).
+// dst = conv(..) [+ res] AND quantize directly into sm_89 p2 activations for soa-repack matmul(s).
 template <bool is_res>
 static __global__ void __launch_bounds__(256) d2_conv_quantize_p2(
         const d2_conv a, float * __restrict__ dst,
@@ -254,7 +254,7 @@ static int d2_fuse_conv_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     return (in + 1) - i;
 }
 
-// DFLASH2_CONV -> sibling gsq-repack matmul(s)
+// DFLASH2_CONV -> sibling soa-repack matmul(s)
 static int d2_fuse_conv(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, const int i) {
     const ggml_tensor * conv = g->nodes[i];
     if (!d2_conv_supported(conv) || conv->ne[2] != 1 || conv->ne[3] != 1) {
@@ -281,7 +281,7 @@ static int d2_fuse_conv(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
                 ggml_get_src_scale(nk, 0) != nullptr || ggml_get_op_params_i32(nk, 1) != GGML_HINT_NONE ||
                 ggml_get_op_params_i32(nk, 2) != 0 ||
                 (ncol > 32 && nk->type != GGML_TYPE_F32) ||
-                !ggml_cuda_gsq_repack_prequant_supported(nk->src[0], conv, nk, cc)) {
+                !ggml_cuda_soa_repack_prequant_supported(nk->src[0], conv, nk, cc)) {
             break;
         }
         bool overlap = false;
@@ -304,18 +304,18 @@ static int d2_fuse_conv(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
     }
 
     const int nu        = (int) (conv->ne[0] / QK_K);
-    const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(ncol);
+    const int ncg_total = ggml_cuda_soa_repack_p2_ncg_total(ncol);
     ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) nu * ncg_total);
     ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) nu * ncg_total);
 
     const auto kernel = conv->src[3] ? d2_conv_quantize_p2<true> : d2_conv_quantize_p2<false>;
     kernel<<<dim3(nu, ncg_total), dim3(32, 8), 0, ctx.stream()>>>(
         d2_conv_args(conv), (float *) conv->data, aq.get(), as.get(), ncg_total, ncol);
-    ggml_cuda_mul_mat_gsq_repack_prequant(ctx, src0s, dsts, n_mats, aq.get(), as.get(), ncol);
+    ggml_cuda_mul_mat_soa_repack_prequant(ctx, src0s, dsts, n_mats, aq.get(), as.get(), ncol);
     return last_j - i;
 }
 
-// DFlash2 FLASH_ATTN_EXT -> gsq-repack wo matmul
+// DFlash2 FLASH_ATTN_EXT -> soa-repack wo matmul
 static int d2_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, const int i) {
     ggml_tensor * fa = g->nodes[i];
     const int im = d2_next(g, i);
@@ -331,7 +331,7 @@ static int d2_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (d2_root(x) != fa || x->data != fa->data || !ggml_is_contiguous(x) ||
             x->ne[0] != fa->ne[0]*fa->ne[1] || x->ne[0] % 256 != 0 ||
-            !ggml_cuda_gsq_repack_prequant_supported(mm->src[0], x, mm, cc)) {
+            !ggml_cuda_soa_repack_prequant_supported(mm->src[0], x, mm, cc)) {
         return 0;
     }
     ggml_cuda_dflash2_attn(ctx, fa, mm);

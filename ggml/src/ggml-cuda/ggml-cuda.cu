@@ -38,7 +38,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
-#include "ggml-cuda/gsq-repack.cuh"
+#include "ggml-cuda/soa-repack.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
@@ -1197,7 +1197,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
-    ggml_cuda_gsq_repack_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
+    ggml_cuda_soa_repack_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3103,8 +3103,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
-    // Repack newly-seen GSQ-RCO weights BEFORE CUDA graph capture starts so repack is never captured into a graph.
-    ggml_cuda_gsq_repack_prepare_graph(*cuda_ctx, cgraph);
+    // Repack newly-seen eligible weights BEFORE CUDA graph capture starts so repack is never captured into a graph.
+    ggml_cuda_soa_repack_prepare_graph(*cuda_ctx, cgraph);
 
     if (ggml_lprof_mode() == 3) {
         use_cuda_graph = false;

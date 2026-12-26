@@ -1,7 +1,7 @@
 #pragma once
 
 // Standalone sm_89 INT8-MMA (m16n8k32.s8.s8) per-256-unit activation quantization primitives.
-// Used by gsq-repack.cu (Lane-SOA GSQ-RCO decode/prefill, Q8_0 p2 Split-K, fused SwiGLU)
+// Used by soa-repack.cu (Lane-SOA quantized decode/prefill, Q8_0 p2 Split-K, fused SwiGLU)
 // and smallops fusion kernels (zero FP32 round-trips, optional fused Rank-1 LoRA A dot).
 
 #include <cuda_fp16.h>

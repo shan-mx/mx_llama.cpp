@@ -1,6 +1,6 @@
 #include "smallops.cuh"
 #include "fusion.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 #include "sm89-p2.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -256,8 +256,8 @@ static bool so_match_attn(const ggml_cgraph * cgraph, const int i, so_attn & m) 
     return true;
 }
 
-// Plan for repacked GSQ-RCO matmuls (+ optional Rank-1 LoRA) immediately reading x from smallops_norm_add_norm_p2 / smallops_attn_combine_p2.
-struct so_gsq_plan {
+// Plan for Lane-SOA repacked matmuls (+ optional Rank-1 LoRA) immediately reading x from smallops_norm_add_norm_p2 / smallops_attn_combine_p2.
+struct so_soa_plan {
     const ggml_tensor * x        = nullptr;
     const ggml_tensor * src0[12] = {};
     ggml_tensor       * dst [12] = {};
@@ -271,7 +271,7 @@ struct so_gsq_plan {
     float               lora_scale = 0.0f;
 };
 
-static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const ggml_tensor * x, const int cc, so_gsq_plan & plan) {
+static bool so_plan_soa_repack(const ggml_cgraph * cgraph, const int last, const ggml_tensor * x, const int cc, so_soa_plan & plan) {
     const int j = so_next(cgraph, last + 1);
     if (j == cgraph->n_nodes || (x->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
@@ -284,7 +284,7 @@ static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const
     const ggml_tensor * x_mm = mm->src[1];
     if (so_matcher::root(x_mm) != x || x_mm->data != x->data || !ggml_is_contiguous(x_mm) ||
             x_mm->type != GGML_TYPE_F32 || x_mm->ne[2] != 1 || x_mm->ne[3] != 1 ||
-            !ggml_cuda_gsq_repack_prequant_supported(mm->src[0], x_mm, mm, cc)) {
+            !ggml_cuda_soa_repack_prequant_supported(mm->src[0], x_mm, mm, cc)) {
         return false;
     }
 
@@ -293,7 +293,7 @@ static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const
     plan.ncol = (int) x_mm->ne[1];
 
     bool matched = false;
-    if (ggml_cuda_should_use_gsq_repack(mm->src[0], x_mm, mm, cc) && j + 4 < cgraph->n_nodes) {
+    if (ggml_cuda_should_use_soa_repack(mm->src[0], x_mm, mm, cc) && j + 4 < cgraph->n_nodes) {
         const ggml_op ops_lora[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_ADD };
         const int out_lora = j + 4;
         if (ggml_can_fuse_subgraph(cgraph, j, 5, ops_lora, &out_lora, 1)) {
@@ -331,7 +331,7 @@ static bool so_plan_gsq_repack(const ggml_cgraph * cgraph, const int last, const
             if (nk->op != GGML_OP_MUL_MAT || nk->src[1] != x_mm || ggml_is_empty(nk) ||
                     ggml_get_src_scale(nk, 0) != nullptr || ggml_get_op_params_i32(nk, 1) != GGML_HINT_NONE ||
                     ggml_get_op_params_i32(nk, 2) != 0 || nk->type != GGML_TYPE_F32 || !ggml_is_contiguous(nk) ||
-                    !ggml_cuda_gsq_repack_prequant_supported(nk->src[0], x_mm, nk, cc)) {
+                    !ggml_cuda_soa_repack_prequant_supported(nk->src[0], x_mm, nk, cc)) {
                 break;
             }
             bool overlap = false;
@@ -555,16 +555,16 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
         }
     }
 
-    so_gsq_plan gplan;
-    if (m.gate && so_plan_gsq_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && gplan.nu == SO_HEADS) {
-        const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(gplan.ncol);
+    so_soa_plan gplan;
+    if (m.gate && so_plan_soa_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && gplan.nu == SO_HEADS) {
+        const int ncg_total = ggml_cuda_soa_repack_p2_ncg_total(gplan.ncol);
         ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) gplan.nu * ncg_total);
         ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) gplan.nu * ncg_total);
         const ggml_cuda_kernel_launch_params params_c(dim3((n_heads + 7) / 8, 1, 1), dim3(32, 8, 1), 0, stream);
         ggml_cuda_kernel_launch(smallops_attn_combine_p2, params_c,
             (const float4 *) parts.ptr, meta.ptr, (const float4 *) m.gate->data, gplan.lora_a,
             aq.get(), as.get(), n_rows, n_chunks, ncg_total);
-        ggml_cuda_mul_mat_gsq_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
+        ggml_cuda_mul_mat_soa_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
             aq.get(), as.get(), gplan.ncol, gplan.lora_b, gplan.lora_scale);
         return gplan.last;
     }
@@ -617,16 +617,16 @@ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
     if (!so_match_norms(cgraph, i, m)) {
         return 0;
     }
-    so_gsq_plan gplan;
-    if (so_plan_gsq_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && !gplan.lora_a && gplan.nu <= 32) {
-        const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(gplan.ncol);
+    so_soa_plan gplan;
+    if (so_plan_soa_repack(cgraph, m.last, m.out, ggml_cuda_info().devices[ctx.device].cc, gplan) && !gplan.lora_a && gplan.nu <= 32) {
+        const int ncg_total = ggml_cuda_soa_repack_p2_ncg_total(gplan.ncol);
         ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) gplan.nu * ncg_total);
         ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) gplan.nu * ncg_total);
         const ggml_cuda_kernel_launch_params params(dim3(gplan.ncol, 1, 1), dim3(32, gplan.nu, 1), 0, ctx.stream());
         ggml_cuda_kernel_launch(smallops_norm_add_norm_p2, params,
             (const float *) m.x->data, (const float *) m.w1->data, (const float *) m.res->data, (const float *) m.w2->data,
             (float *) m.sum->data, aq.get(), as.get(), m.eps1, m.eps2, gplan.nu, ncg_total, gplan.ncol);
-        ggml_cuda_mul_mat_gsq_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
+        ggml_cuda_mul_mat_soa_repack_prequant(ctx, gplan.src0, gplan.dst, gplan.n_mats,
             aq.get(), as.get(), gplan.ncol, nullptr, 0.0f);
         return gplan.last - i;
     }

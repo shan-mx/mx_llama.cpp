@@ -1,6 +1,6 @@
 #include "common-launch.cuh"
 #include "dflash2.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 #include "mmq-few.cuh"
 
 #include <algorithm>
@@ -638,9 +638,9 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
             }
         }
         const int cc        = ggml_cuda_info().devices[ctx.device].cc;
-        const bool repacked = ggml_cuda_gsq_repack_is_active(w, cc);
+        const bool repacked = ggml_cuda_soa_repack_is_active(w, cc);
         if (repacked) {
-            ggml_cuda_gsq_repack_ensure_tensor(ctx, w);
+            ggml_cuda_soa_repack_ensure_tensor(ctx, w);
         }
         GGML_ASSERT(rest.size() == DFLASH2_REST && n_groups <= DFLASH2_MAX_GROUPS);
         if (!ctx.dflash2_rows || ctx.dflash2_rows->w != w->data) {
@@ -657,7 +657,7 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
 
         dflash2_project<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(args, coef.get());
         if (repacked) {
-            ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+            ggml_cuda_soa_repack_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
         } else {
             ggml_cuda_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
         }

@@ -9,7 +9,7 @@
 #include "quantize-unpack.cuh"
 #include "sm89-p2.cuh"
 #include "dflash2.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 
 #include <algorithm>
 #include <unordered_set>
@@ -22,28 +22,28 @@
 
 using namespace ggml_cuda_mma;
 
-static constexpr int GSQ_RP_MAX_NCG   = 4;
-static constexpr int GSQ_RP_NCOLS     = 8;
-static constexpr int GSQ_RP_NROWS     = 16;
-static constexpr int GSQ_RP_MAX_BATCH = 12;
+static constexpr int SOA_RP_MAX_NCG   = 4;
+static constexpr int SOA_RP_NCOLS     = 8;
+static constexpr int SOA_RP_NROWS     = 16;
+static constexpr int SOA_RP_MAX_BATCH = 12;
 
-struct gsq_rp_mats {
-    const char * x[GSQ_RP_MAX_BATCH];
-    void       * dst[GSQ_RP_MAX_BATCH];
-    int          tile_end[GSQ_RP_MAX_BATCH]; // prefix sum of 16-row tiles across batched siblings
-    int          stride_dst[GSQ_RP_MAX_BATCH];
+struct soa_rp_mats {
+    const char * x[SOA_RP_MAX_BATCH];
+    void       * dst[SOA_RP_MAX_BATCH];
+    int          tile_end[SOA_RP_MAX_BATCH]; // prefix sum of 16-row tiles across batched siblings
+    int          stride_dst[SOA_RP_MAX_BATCH];
     int          n;
 };
 
-// Prefill tile constants (matching gsq-prefill.cuh 64x128 2-blocks/SM layout)
-static constexpr int GSQ_RP_PF_M_OUT     = 64;
-static constexpr int GSQ_RP_PF_N_OUT     = 128;
-static constexpr int GSQ_RP_PF_STRIDE_QS = 68;
-static constexpr int GSQ_RP_PF_QS_BYTES  = GSQ_RP_PF_M_OUT * GSQ_RP_PF_STRIDE_QS * (int) sizeof(int); // 17,408 B
-static constexpr int GSQ_RP_PF_LS_BYTES  = GSQ_RP_PF_M_OUT * 8 * (int) sizeof(int8_t);                //    512 B
-static constexpr int GSQ_RP_PF_D_BYTES   = GSQ_RP_PF_M_OUT * (int) sizeof(float);                     //    256 B
+// Prefill tile constants (64x128 2-blocks/SM layout)
+static constexpr int SOA_RP_PF_M_OUT     = 64;
+static constexpr int SOA_RP_PF_N_OUT     = 128;
+static constexpr int SOA_RP_PF_STRIDE_QS = 68;
+static constexpr int SOA_RP_PF_QS_BYTES  = SOA_RP_PF_M_OUT * SOA_RP_PF_STRIDE_QS * (int) sizeof(int); // 17,408 B
+static constexpr int SOA_RP_PF_LS_BYTES  = SOA_RP_PF_M_OUT * 8 * (int) sizeof(int8_t);                //    512 B
+static constexpr int SOA_RP_PF_D_BYTES   = SOA_RP_PF_M_OUT * (int) sizeof(float);                     //    256 B
 
-static constexpr __host__ __device__ int gsq_rp_unit_size(const ggml_type type) {
+static constexpr __host__ __device__ int soa_rp_unit_size(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);   // 110 -> 1760 B/tile
         case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs); //  98 -> 1568 B/tile
@@ -60,11 +60,11 @@ static constexpr __host__ __device__ int gsq_rp_unit_size(const ggml_type type) 
     }
 }
 
-static constexpr __host__ __device__ int gsq_rp_tile_bytes(const ggml_type type) {
-    return 16 * gsq_rp_unit_size(type);
+static constexpr __host__ __device__ int soa_rp_tile_bytes(const ggml_type type) {
+    return 16 * soa_rp_unit_size(type);
 }
 
-static constexpr __host__ __device__ int gsq_rp_lut_bytes(const ggml_type type) {
+static constexpr __host__ __device__ int soa_rp_lut_bytes(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ3_S:   return  512 * (int) sizeof(uint32_t); // 2048 B
         case GGML_TYPE_IQ3_XXS: return  256 * (int) sizeof(uint32_t); // 1024 B
@@ -77,27 +77,27 @@ static constexpr __host__ __device__ int gsq_rp_lut_bytes(const ggml_type type) 
     }
 }
 
-static __device__ __forceinline__ uint4 gsq_ld_cs_u4(const void * p) {
+static __device__ __forceinline__ uint4 soa_ld_cs_u4(const void * p) {
     uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
 
-static __device__ __forceinline__ uint2 gsq_ld_cs_u2(const void * p) {
+static __device__ __forceinline__ uint2 soa_ld_cs_u2(const void * p) {
     uint2 v;
     asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];"
         : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
 }
 
-static __device__ __forceinline__ uint32_t gsq_ld_cs_u32(const void * p) {
+static __device__ __forceinline__ uint32_t soa_ld_cs_u32(const void * p) {
     uint32_t v;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 
-static __device__ __forceinline__ void gsq_mma_k16(int (&c)[4], const uint32_t a0, const uint32_t a1, const uint32_t b0) {
+static __device__ __forceinline__ void soa_mma_k16(int (&c)[4], const uint32_t a0, const uint32_t a1, const uint32_t b0) {
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(b0));
@@ -108,11 +108,11 @@ static __device__ __forceinline__ void gsq_mma_k16(int (&c)[4], const uint32_t a
 // ============================================================================
 
 template <ggml_type type>
-static __global__ void gsq_repack_tile_kernel(
+static __global__ void soa_repack_tile_kernel(
         const char * __restrict__ src, char * __restrict__ dst,
         const int nu, const int64_t stride_row_src) {
-    constexpr int unit_size  = gsq_rp_unit_size(type);
-    constexpr int tile_bytes = gsq_rp_tile_bytes(type);
+    constexpr int unit_size  = soa_rp_unit_size(type);
+    constexpr int tile_bytes = soa_rp_tile_bytes(type);
 
     const int tile_row = blockIdx.x;
     const int u        = blockIdx.y;
@@ -522,8 +522,8 @@ static __global__ void gsq_repack_tile_kernel(
 // ============================================================================
 
 template <ggml_type type>
-static __device__ __forceinline__ void gsq_rp_stage_luts(uint32_t * s_lut, const int tid, const int nthreads) {
-    constexpr int lut_bytes = gsq_rp_lut_bytes(type);
+static __device__ __forceinline__ void soa_rp_stage_luts(uint32_t * s_lut, const int tid, const int nthreads) {
+    constexpr int lut_bytes = soa_rp_lut_bytes(type);
     if constexpr (lut_bytes > 0) {
         int4 * s_lut4 = (int4 *) s_lut;
         const int4 * g_lut4 = nullptr;
@@ -543,7 +543,7 @@ static __device__ __forceinline__ void gsq_rp_stage_luts(uint32_t * s_lut, const
     GGML_UNUSED_VARS(s_lut, tid, nthreads);
 }
 
-static __device__ __forceinline__ int gsq_rp_unpack_q3k_sc(const uint32_t s0, const uint32_t s1, const uint32_t s2, const int ksc) {
+static __device__ __forceinline__ int soa_rp_unpack_q3k_sc(const uint32_t s0, const uint32_t s1, const uint32_t s2, const int ksc) {
     uint32_t tmp;
     if (ksc == 0) {
         tmp = (s0 & 0x0F0F0F0Fu) | ((s2 & 0x03030303u) << 4);
@@ -557,7 +557,7 @@ static __device__ __forceinline__ int gsq_rp_unpack_q3k_sc(const uint32_t s0, co
     return __vsub4((int) tmp, 0x20202020);
 }
 
-static __device__ __forceinline__ uint32_t gsq_rp_q3k_apply_sc(const int sc, const int qu) {
+static __device__ __forceinline__ uint32_t soa_rp_q3k_apply_sc(const int sc, const int qu) {
     const int sc2 = sc + sc, sc3 = sc2 + sc, sc4 = sc2 + sc2;
     const uint32_t lut_lo = __byte_perm(__byte_perm(sc4, sc3, 0x0040), __byte_perm(sc2, sc, 0x0040), 0x5410);
     const uint32_t lut_hi = __byte_perm(__byte_perm(0, -sc, 0x0040), __byte_perm(-sc2, -sc3, 0x0040), 0x5410);
@@ -565,7 +565,7 @@ static __device__ __forceinline__ uint32_t gsq_rp_q3k_apply_sc(const int sc, con
     return __byte_perm(lut_lo, lut_hi, sel);
 }
 
-static __device__ __forceinline__ uint32_t gsq_rp_q2k_apply_sc(const uint32_t sc, const uint32_t q4) {
+static __device__ __forceinline__ uint32_t soa_rp_q2k_apply_sc(const uint32_t sc, const uint32_t q4) {
     const uint32_t lut = (sc << 8) | ((2u * sc) << 16) | ((3u * sc) << 24);
     const uint32_t sel = __byte_perm(q4 | (q4 >> 4), 0u, 0x0020);
     return __byte_perm(lut, 0u, sel);
@@ -576,90 +576,90 @@ static __device__ __forceinline__ uint32_t gsq_rp_q2k_apply_sc(const uint32_t sc
 // ============================================================================
 
 template <ggml_type type>
-struct gsq_rp_tile_regs;
+struct soa_rp_tile_regs;
 
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ3_S>   { uint4 qs0, qs1, sg; uint32_t qh_w, mv; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ3_XXS> { uint4 qs0, qs1, aux; uint32_t d_u; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_Q3_K>    { uint4 qs0, qs1, hm; uint32_t m0, m1; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ4_XS>  { uint4 q00, q01, q10, q11; uint32_t m; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_Q4_K>    { uint4 q00, q01, q10, q11; uint2 hdr; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_Q2_K>    { uint4 qs0, qs1; uint2 scw, dmw; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ2_S>   { uint4 qs, sg; uint2 qh_sc; uint32_t d_u; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ2_XS>  { uint4 qs0, qs1; uint32_t sc_w, d_u; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ2_XXS> { uint4 qs0, qs1; uint32_t d_u; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ1_S>   { uint4 qs; uint2 qh; uint32_t d_u; };
-template <> struct gsq_rp_tile_regs<GGML_TYPE_IQ1_M>   { uint4 qs; uint2 qh; uint32_t sc; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ3_S>   { uint4 qs0, qs1, sg; uint32_t qh_w, mv; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ3_XXS> { uint4 qs0, qs1, aux; uint32_t d_u; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_Q3_K>    { uint4 qs0, qs1, hm; uint32_t m0, m1; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ4_XS>  { uint4 q00, q01, q10, q11; uint32_t m; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_Q4_K>    { uint4 q00, q01, q10, q11; uint2 hdr; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_Q2_K>    { uint4 qs0, qs1; uint2 scw, dmw; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ2_S>   { uint4 qs, sg; uint2 qh_sc; uint32_t d_u; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ2_XS>  { uint4 qs0, qs1; uint32_t sc_w, d_u; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ2_XXS> { uint4 qs0, qs1; uint32_t d_u; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ1_S>   { uint4 qs; uint2 qh; uint32_t d_u; };
+template <> struct soa_rp_tile_regs<GGML_TYPE_IQ1_M>   { uint4 qs; uint2 qh; uint32_t sc; };
 
 template <ggml_type type>
-static __device__ __forceinline__ gsq_rp_tile_regs<type> gsq_rp_load_tile(const char * __restrict__ tile_ptr) {
+static __device__ __forceinline__ soa_rp_tile_regs<type> soa_rp_load_tile(const char * __restrict__ tile_ptr) {
     const int lane = threadIdx.x;
     const int g    = lane >> 2;
     const int t    = lane & 3;
-    gsq_rp_tile_regs<type> r;
+    soa_rp_tile_regs<type> r;
     if constexpr (type == GGML_TYPE_IQ3_S) {
-        r.qs0  = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1  = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.sg   = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        r.qh_w = gsq_ld_cs_u32(tile_ptr + 1536 + lane * 4);
-        r.mv   = (t < 3) ? gsq_ld_cs_u32(tile_ptr + 1664 + (3 * g + t) * 4) : 0u;
+        r.qs0  = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1  = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.sg   = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        r.qh_w = soa_ld_cs_u32(tile_ptr + 1536 + lane * 4);
+        r.mv   = (t < 3) ? soa_ld_cs_u32(tile_ptr + 1664 + (3 * g + t) * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-        r.qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.aux = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        r.d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1536 + g * 4) : 0u;
+        r.qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.aux = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        r.d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1536 + g * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_Q3_K) {
-        r.qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.hm  = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        r.qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.hm  = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
         const uint32_t * mp = (const uint32_t *) (tile_ptr + 1536) + 7 * g;
-        r.m0 = (t < 3) ? gsq_ld_cs_u32(mp + 2 * t + 0) : gsq_ld_cs_u32(mp + 6);
-        r.m1 = (t < 3) ? gsq_ld_cs_u32(mp + 2 * t + 1) : 0u;
+        r.m0 = (t < 3) ? soa_ld_cs_u32(mp + 2 * t + 0) : soa_ld_cs_u32(mp + 6);
+        r.m1 = (t < 3) ? soa_ld_cs_u32(mp + 2 * t + 1) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-        r.q00 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.q01 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.q10 = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        r.q11 = gsq_ld_cs_u4(tile_ptr + 1536 + lane * 16);
-        r.m   = gsq_ld_cs_u32(tile_ptr + 2048 + lane * 4);
+        r.q00 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.q01 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.q10 = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        r.q11 = soa_ld_cs_u4(tile_ptr + 1536 + lane * 16);
+        r.m   = soa_ld_cs_u32(tile_ptr + 2048 + lane * 4);
     } else if constexpr (type == GGML_TYPE_Q4_K) {
-        r.q00 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.q01 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.q10 = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        r.q11 = gsq_ld_cs_u4(tile_ptr + 1536 + lane * 16);
-        r.hdr = gsq_ld_cs_u2(tile_ptr + 2048 + lane * 8);
+        r.q00 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.q01 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.q10 = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        r.q11 = soa_ld_cs_u4(tile_ptr + 1536 + lane * 16);
+        r.hdr = soa_ld_cs_u2(tile_ptr + 2048 + lane * 8);
     } else if constexpr (type == GGML_TYPE_Q2_K) {
-        r.qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.scw = gsq_ld_cs_u2(tile_ptr + 1024 + lane * 8);
-        r.dmw = (t == 0) ? gsq_ld_cs_u2(tile_ptr + 1280 + g * 8) : make_uint2(0u, 0u);
+        r.qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.scw = soa_ld_cs_u2(tile_ptr + 1024 + lane * 8);
+        r.dmw = (t == 0) ? soa_ld_cs_u2(tile_ptr + 1280 + g * 8) : make_uint2(0u, 0u);
     } else if constexpr (type == GGML_TYPE_IQ2_S) {
-        r.qs    = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.sg    = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.qh_sc = gsq_ld_cs_u2(tile_ptr + 1024 + lane * 8);
-        r.d_u   = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1280 + g * 4) : 0u;
+        r.qs    = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.sg    = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.qh_sc = soa_ld_cs_u2(tile_ptr + 1024 + lane * 8);
+        r.d_u   = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1280 + g * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ2_XS) {
-        r.qs0  = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1  = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.sc_w = gsq_ld_cs_u32(tile_ptr + 1024 + lane * 4);
-        r.d_u  = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1152 + g * 4) : 0u;
+        r.qs0  = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1  = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.sc_w = soa_ld_cs_u32(tile_ptr + 1024 + lane * 4);
+        r.d_u  = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1152 + g * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-        r.qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        r.qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        r.d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1024 + g * 4) : 0u;
+        r.qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        r.qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        r.d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1024 + g * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ1_S) {
-        r.qs  = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-        r.qh  = gsq_ld_cs_u2(tile_ptr + 512 + lane * 8);
-        r.d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 768 + g * 4) : 0u;
+        r.qs  = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+        r.qh  = soa_ld_cs_u2(tile_ptr + 512 + lane * 8);
+        r.d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 768 + g * 4) : 0u;
     } else if constexpr (type == GGML_TYPE_IQ1_M) {
-        r.qs = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-        r.qh = gsq_ld_cs_u2(tile_ptr + 512 + lane * 8);
-        r.sc = gsq_ld_cs_u32(tile_ptr + 768 + lane * 4);
+        r.qs = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+        r.qh = soa_ld_cs_u2(tile_ptr + 512 + lane * 8);
+        r.sc = soa_ld_cs_u32(tile_ptr + 768 + lane * 4);
     }
     return r;
 }
 
 template <ggml_type type, int ncg, bool has_lora>
-static __device__ __forceinline__ void gsq_rp_vec_dot_p2(
-        const gsq_rp_tile_regs<type> & tr,
+static __device__ __forceinline__ void soa_rp_vec_dot_p2(
+        const soa_rp_tile_regs<type> & tr,
         const u4_act_p2_q * __restrict__ aq_u,
         const u4_act_p2_s * __restrict__ as_u,
         const uint32_t * __restrict__ s_lut,
@@ -696,10 +696,10 @@ static __device__ __forceinline__ void gsq_rp_vec_dot_p2(
             const uint4 b2 = __ldg(&aq_u[c].q[j][lane]);
             int ql0[4] = {0, 0, 0, 0}, qh0[4] = {0, 0, 0, 0};
             int ql1[4] = {0, 0, 0, 0}, qh1[4] = {0, 0, 0, 0};
-            gsq_mma_k16(ql0, (uint32_t) lo0[0], (uint32_t) lo0[1], b2.x);
-            gsq_mma_k16(qh0, (uint32_t) hi0[0], (uint32_t) hi0[1], b2.y);
-            gsq_mma_k16(ql1, (uint32_t) lo1[0], (uint32_t) lo1[1], b2.z);
-            gsq_mma_k16(qh1, (uint32_t) hi1[0], (uint32_t) hi1[1], b2.w);
+            soa_mma_k16(ql0, (uint32_t) lo0[0], (uint32_t) lo0[1], b2.x);
+            soa_mma_k16(qh0, (uint32_t) hi0[0], (uint32_t) hi0[1], b2.y);
+            soa_mma_k16(ql1, (uint32_t) lo1[0], (uint32_t) lo1[1], b2.z);
+            soa_mma_k16(qh1, (uint32_t) hi1[0], (uint32_t) hi1[1], b2.w);
             acc[c][0] += ql0[0] * scl0[0] + qh0[0] * sch0[0] + ql1[0] * scl1[0] + qh1[0] * sch1[0];
             acc[c][1] += ql0[1] * scl0[0] + qh0[1] * sch0[0] + ql1[1] * scl1[0] + qh1[1] * sch1[0];
             acc[c][2] += ql0[2] * scl0[1] + qh0[2] * sch0[1] + ql1[2] * scl1[1] + qh1[2] * sch1[1];
@@ -864,18 +864,18 @@ static __device__ __forceinline__ void gsq_rp_vec_dot_p2(
                 const int s0  = 4 * n + j0;
                 const int s1  = 4 * n + j1;
                 const int ksc = 2 * n + p;
-                const int sc_p0 = gsq_rp_unpack_q3k_sc(s0_0, s0_1, s0_2, ksc);
-                const int sc_p1 = gsq_rp_unpack_q3k_sc(s1_0, s1_1, s1_2, ksc);
+                const int sc_p0 = soa_rp_unpack_q3k_sc(s0_0, s0_1, s0_2, ksc);
+                const int sc_p1 = soa_rp_unpack_q3k_sc(s1_0, s1_1, s1_2, ksc);
 
-                const uint32_t a0_lo0 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >>  0), (int) (((ql[0][n][0] >> (2 * j0)) & 0x03030303u) | (((qh[0][0] >> s0) & 0x01010101u) << 2)));
-                const uint32_t a0_hi0 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >>  8), (int) (((ql[0][n][1] >> (2 * j0)) & 0x03030303u) | (((qh[0][1] >> s0) & 0x01010101u) << 2)));
-                const uint32_t a0_lo1 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >>  0), (int) (((ql[1][n][0] >> (2 * j0)) & 0x03030303u) | (((qh[1][0] >> s0) & 0x01010101u) << 2)));
-                const uint32_t a0_hi1 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >>  8), (int) (((ql[1][n][1] >> (2 * j0)) & 0x03030303u) | (((qh[1][1] >> s0) & 0x01010101u) << 2)));
+                const uint32_t a0_lo0 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >>  0), (int) (((ql[0][n][0] >> (2 * j0)) & 0x03030303u) | (((qh[0][0] >> s0) & 0x01010101u) << 2)));
+                const uint32_t a0_hi0 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >>  8), (int) (((ql[0][n][1] >> (2 * j0)) & 0x03030303u) | (((qh[0][1] >> s0) & 0x01010101u) << 2)));
+                const uint32_t a0_lo1 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >>  0), (int) (((ql[1][n][0] >> (2 * j0)) & 0x03030303u) | (((qh[1][0] >> s0) & 0x01010101u) << 2)));
+                const uint32_t a0_hi1 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >>  8), (int) (((ql[1][n][1] >> (2 * j0)) & 0x03030303u) | (((qh[1][1] >> s0) & 0x01010101u) << 2)));
 
-                const uint32_t a1_lo0 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >> 16), (int) (((ql[0][n][0] >> (2 * j1)) & 0x03030303u) | (((qh[0][0] >> s1) & 0x01010101u) << 2)));
-                const uint32_t a1_hi0 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >> 24), (int) (((ql[0][n][1] >> (2 * j1)) & 0x03030303u) | (((qh[0][1] >> s1) & 0x01010101u) << 2)));
-                const uint32_t a1_lo1 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >> 16), (int) (((ql[1][n][0] >> (2 * j1)) & 0x03030303u) | (((qh[1][0] >> s1) & 0x01010101u) << 2)));
-                const uint32_t a1_hi1 = gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >> 24), (int) (((ql[1][n][1] >> (2 * j1)) & 0x03030303u) | (((qh[1][1] >> s1) & 0x01010101u) << 2)));
+                const uint32_t a1_lo0 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >> 16), (int) (((ql[0][n][0] >> (2 * j1)) & 0x03030303u) | (((qh[0][0] >> s1) & 0x01010101u) << 2)));
+                const uint32_t a1_hi0 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p0 >> 24), (int) (((ql[0][n][1] >> (2 * j1)) & 0x03030303u) | (((qh[0][1] >> s1) & 0x01010101u) << 2)));
+                const uint32_t a1_lo1 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >> 16), (int) (((ql[1][n][0] >> (2 * j1)) & 0x03030303u) | (((qh[1][0] >> s1) & 0x01010101u) << 2)));
+                const uint32_t a1_hi1 = soa_rp_q3k_apply_sc((int) (int8_t) (sc_p1 >> 24), (int) (((ql[1][n][1] >> (2 * j1)) & 0x03030303u) | (((qh[1][1] >> s1) & 0x01010101u) << 2)));
 
 #pragma unroll
                 for (int c = 0; c < ncg; ++c) {
@@ -1025,20 +1025,20 @@ static __device__ __forceinline__ void gsq_rp_vec_dot_p2(
                 const uint32_t sc0_w = __shfl_sync(mask, tr.scw.x, ksc, 4);
                 const uint32_t sc1_w = __shfl_sync(mask, tr.scw.y, ksc, 4);
 
-                const uint32_t d0_lo0 = gsq_rp_q2k_apply_sc((sc0_w >>  0) & 0x0Fu, (qv[0][n][0] >> (2 * j0)) & 0x03030303u);
-                const uint32_t d0_hi0 = gsq_rp_q2k_apply_sc((sc0_w >>  8) & 0x0Fu, (qv[0][n][1] >> (2 * j0)) & 0x03030303u);
-                const uint32_t d0_lo1 = gsq_rp_q2k_apply_sc((sc1_w >>  0) & 0x0Fu, (qv[1][n][0] >> (2 * j0)) & 0x03030303u);
-                const uint32_t d0_hi1 = gsq_rp_q2k_apply_sc((sc1_w >>  8) & 0x0Fu, (qv[1][n][1] >> (2 * j0)) & 0x03030303u);
+                const uint32_t d0_lo0 = soa_rp_q2k_apply_sc((sc0_w >>  0) & 0x0Fu, (qv[0][n][0] >> (2 * j0)) & 0x03030303u);
+                const uint32_t d0_hi0 = soa_rp_q2k_apply_sc((sc0_w >>  8) & 0x0Fu, (qv[0][n][1] >> (2 * j0)) & 0x03030303u);
+                const uint32_t d0_lo1 = soa_rp_q2k_apply_sc((sc1_w >>  0) & 0x0Fu, (qv[1][n][0] >> (2 * j0)) & 0x03030303u);
+                const uint32_t d0_hi1 = soa_rp_q2k_apply_sc((sc1_w >>  8) & 0x0Fu, (qv[1][n][1] >> (2 * j0)) & 0x03030303u);
 
                 const uint32_t m0_lo0 = ((sc0_w >>  4) & 0x0Fu) * 0x01010101u;
                 const uint32_t m0_hi0 = ((sc0_w >> 12) & 0x0Fu) * 0x01010101u;
                 const uint32_t m0_lo1 = ((sc1_w >>  4) & 0x0Fu) * 0x01010101u;
                 const uint32_t m0_hi1 = ((sc1_w >> 12) & 0x0Fu) * 0x01010101u;
 
-                const uint32_t d1_lo0 = gsq_rp_q2k_apply_sc((sc0_w >> 16) & 0x0Fu, (qv[0][n][0] >> (2 * j1)) & 0x03030303u);
-                const uint32_t d1_hi0 = gsq_rp_q2k_apply_sc((sc0_w >> 24) & 0x0Fu, (qv[0][n][1] >> (2 * j1)) & 0x03030303u);
-                const uint32_t d1_lo1 = gsq_rp_q2k_apply_sc((sc1_w >> 16) & 0x0Fu, (qv[1][n][0] >> (2 * j1)) & 0x03030303u);
-                const uint32_t d1_hi1 = gsq_rp_q2k_apply_sc((sc1_w >> 24) & 0x0Fu, (qv[1][n][1] >> (2 * j1)) & 0x03030303u);
+                const uint32_t d1_lo0 = soa_rp_q2k_apply_sc((sc0_w >> 16) & 0x0Fu, (qv[0][n][0] >> (2 * j1)) & 0x03030303u);
+                const uint32_t d1_hi0 = soa_rp_q2k_apply_sc((sc0_w >> 24) & 0x0Fu, (qv[0][n][1] >> (2 * j1)) & 0x03030303u);
+                const uint32_t d1_lo1 = soa_rp_q2k_apply_sc((sc1_w >> 16) & 0x0Fu, (qv[1][n][0] >> (2 * j1)) & 0x03030303u);
+                const uint32_t d1_hi1 = soa_rp_q2k_apply_sc((sc1_w >> 24) & 0x0Fu, (qv[1][n][1] >> (2 * j1)) & 0x03030303u);
 
                 const uint32_t m1_lo0 = ((sc0_w >> 20) & 0x0Fu) * 0x01010101u;
                 const uint32_t m1_hi0 = ((sc0_w >> 28) & 0x0Fu) * 0x01010101u;
@@ -1304,7 +1304,7 @@ static __device__ __forceinline__ void gsq_rp_vec_dot_p2(
     GGML_UNUSED_VARS(s_lut, lb0, lb1);
 }
 
-static constexpr __host__ __device__ int gsq_rp_decode_min_blocks(const ggml_type type, const int ncg, const int nwarps) {
+static constexpr __host__ __device__ int soa_rp_decode_min_blocks(const ggml_type type, const int ncg, const int nwarps) {
     GGML_UNUSED(type);
     // 3 blocks/SM for 4-warp CTAs (up to 168 regs/thread) keeps cur+nxt software pipeline un-squeezed at N=16/24;
     // 6 blocks/SM for 2-warp CTAs (nw=2, nv=1) maintains 384 threads/SM occupancy.
@@ -1314,9 +1314,9 @@ static constexpr __host__ __device__ int gsq_rp_decode_min_blocks(const ggml_typ
 }
 
 template <ggml_type type, int ncg, int nw, int nv, bool has_lora, ggml_type type_dst = GGML_TYPE_F32>
-__launch_bounds__(nw * nv * WARP_SIZE, gsq_rp_decode_min_blocks(type, ncg, nw * nv))
-static __global__ void gsq_repack_mul_mat_few(
-        const __grid_constant__ gsq_rp_mats mats,
+__launch_bounds__(nw * nv * WARP_SIZE, soa_rp_decode_min_blocks(type, ncg, nw * nv))
+static __global__ void soa_repack_mul_mat_few(
+        const __grid_constant__ soa_rp_mats mats,
         const u4_act_p2_q * __restrict__ act_q,
         const u4_act_p2_s * __restrict__ act_s,
         const float       * __restrict__ lora_b,
@@ -1324,8 +1324,8 @@ static __global__ void gsq_repack_mul_mat_few(
         const int nu, const int ncols_dst) {
 #if defined(TURING_MMA_AVAILABLE)
     constexpr int nwarps     = nw * nv;
-    constexpr int tile_bytes = gsq_rp_tile_bytes(type);
-    constexpr int lut_bytes  = gsq_rp_lut_bytes(type);
+    constexpr int tile_bytes = soa_rp_tile_bytes(type);
+    constexpr int lut_bytes  = soa_rp_lut_bytes(type);
 
     extern __shared__ char smem_rp[];
     uint32_t * s_lut = (uint32_t *) smem_rp;
@@ -1335,7 +1335,7 @@ static __global__ void gsq_repack_mul_mat_few(
     const int iv   = wid / nw;
     const int tid  = wid * WARP_SIZE + lane;
     if constexpr (lut_bytes > 0) {
-        gsq_rp_stage_luts<type>(s_lut, tid, nwarps * WARP_SIZE);
+        soa_rp_stage_luts<type>(s_lut, tid, nwarps * WARP_SIZE);
     }
 
     const int global_tile = blockIdx.x * nv + iv;
@@ -1357,20 +1357,20 @@ static __global__ void gsq_repack_mul_mat_few(
     if constexpr (has_lora) {
         const int g = lane >> 2;
         if (active) {
-            lb0 = lora_scale * lora_b[entry_tile_row * GSQ_RP_NROWS + g + 0];
-            lb1 = lora_scale * lora_b[entry_tile_row * GSQ_RP_NROWS + g + 8];
+            lb0 = lora_scale * lora_b[entry_tile_row * SOA_RP_NROWS + g + 0];
+            lb1 = lora_scale * lora_b[entry_tile_row * SOA_RP_NROWS + g + 8];
         }
     }
 
     float sum[ncg][4] = {{0.0f}};
     if (active && iw < nu) {
-        gsq_rp_tile_regs<type> cur = gsq_rp_load_tile<type>(tile_base + (int64_t) iw * tile_bytes);
+        soa_rp_tile_regs<type> cur = soa_rp_load_tile<type>(tile_base + (int64_t) iw * tile_bytes);
         for (int iu = iw; iu < nu; iu += nw) {
-            gsq_rp_tile_regs<type> nxt;
+            soa_rp_tile_regs<type> nxt;
             if (iu + nw < nu) {
-                nxt = gsq_rp_load_tile<type>(tile_base + (int64_t) (iu + nw) * tile_bytes);
+                nxt = soa_rp_load_tile<type>(tile_base + (int64_t) (iu + nw) * tile_bytes);
             }
-            gsq_rp_vec_dot_p2<type, ncg, has_lora>(
+            soa_rp_vec_dot_p2<type, ncg, has_lora>(
                 cur,
                 act_q + (int64_t) iu * ncg,
                 act_s + (int64_t) iu * ncg,
@@ -1416,9 +1416,9 @@ static __global__ void gsq_repack_mul_mat_few(
     }
     const int t0       = (m > 0) ? mats.tile_end[m - 1] : 0;
     const int tile_row = global_tile - t0;
-    const int nrows_m  = (mats.tile_end[m] - t0) * GSQ_RP_NROWS;
+    const int nrows_m  = (mats.tile_end[m] - t0) * SOA_RP_NROWS;
     const int stride_m = mats.stride_dst[m];
-    const int row0     = tile_row * GSQ_RP_NROWS;
+    const int row0     = tile_row * SOA_RP_NROWS;
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
     dst_t * dst_m      = (dst_t *) mats.dst[m];
 #pragma unroll
@@ -1426,7 +1426,7 @@ static __global__ void gsq_repack_mul_mat_few(
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int i = row0 + tile<16, 8, int>::get_i(l);
-            const int j = c * GSQ_RP_NCOLS + tile<16, 8, int>::get_j(l);
+            const int j = c * SOA_RP_NCOLS + tile<16, 8, int>::get_j(l);
             if (i < nrows_m && j < ncols_dst) {
                 dst_m[(int64_t) j * stride_m + i] = ggml_cuda_cast<dst_t>(sum[c][l]);
             }
@@ -1439,11 +1439,11 @@ static __global__ void gsq_repack_mul_mat_few(
 }
 
 // ============================================================================
-// 4. Repacked 64x128 Prefill Kernel (N >= 33, all 8 GSQ-RCO types + LoRA)
+// 4. Repacked 64x128 Prefill Kernel (N >= 33, all Lane-SOA types + LoRA)
 // ============================================================================
 
 template <ggml_type type>
-static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
+static __device__ __forceinline__ void soa_rp_decode_tile_to_sA(
         const char * __restrict__ tile_ptr, int * __restrict__ sA_qs_16,
         int8_t * __restrict__ sA_ls_16, float * __restrict__ sA_d_16,
         const uint32_t * __restrict__ s_lut) {
@@ -1453,19 +1453,19 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
     const unsigned mask = 0xFFFFFFFFu;
 
     if constexpr (type == GGML_TYPE_IQ3_S) {
-        const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint4 sg  = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        uint32_t qh_w   = gsq_ld_cs_u32(tile_ptr + 1536 + lane * 4);
-        const uint32_t mv = (t < 3) ? gsq_ld_cs_u32(tile_ptr + 1664 + (3 * g + t) * 4) : 0u;
+        const uint4 qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint4 sg  = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        uint32_t qh_w   = soa_ld_cs_u32(tile_ptr + 1536 + lane * 4);
+        const uint32_t mv = (t < 3) ? soa_ld_cs_u32(tile_ptr + 1664 + (3 * g + t) * 4) : 0u;
         const uint32_t sc0 = __shfl_sync(mask, mv, 0, 4);
         const uint32_t sc1 = __shfl_sync(mask, mv, 1, 4);
         const uint32_t d_u = __shfl_sync(mask, mv, 2, 4);
 
         const uint32_t q_arr[8]  = { qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w };
         const uint32_t sg_arr[4] = { sg.x, sg.y, sg.z, sg.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
@@ -1500,17 +1500,17 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = d01.y;
         }
     } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
-        const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint4 aux = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        const uint32_t d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1536 + g * 4) : 0u;
+        const uint4 qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint4 aux = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        const uint32_t d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1536 + g * 4) : 0u;
 
         const uint32_t smask    = (t & 1) ? 0x80402010u : 0x08040201u;
         const int sh_lo         = 7 * (t >> 1);
         const int sh_hi         = 7 * (2 + (t >> 1));
         const uint32_t q_arr[8] = { qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1549,12 +1549,12 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = 0.25f * d01.y;
         }
     } else if constexpr (type == GGML_TYPE_Q3_K) {
-        const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint4 hm  = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        const uint4 qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint4 hm  = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
         const uint32_t * mp = (const uint32_t *) (tile_ptr + 1536) + 7 * g;
-        const uint32_t m0 = (t < 3) ? gsq_ld_cs_u32(mp + 2 * t + 0) : gsq_ld_cs_u32(mp + 6);
-        const uint32_t m1 = (t < 3) ? gsq_ld_cs_u32(mp + 2 * t + 1) : 0u;
+        const uint32_t m0 = (t < 3) ? soa_ld_cs_u32(mp + 2 * t + 0) : soa_ld_cs_u32(mp + 6);
+        const uint32_t m1 = (t < 3) ? soa_ld_cs_u32(mp + 2 * t + 1) : 0u;
 
         const uint32_t s0_0 = __shfl_sync(mask, m0, 0, 4);
         const uint32_t s0_1 = __shfl_sync(mask, m1, 0, 4);
@@ -1569,7 +1569,7 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             {{ qs1.x, qs1.y }, { qs1.z, qs1.w }},
         };
         const uint32_t qh[2][2] = {{ hm.x, hm.y }, { hm.z, hm.w }};
-        int * r_qs[2] = { sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS };
+        int * r_qs[2] = { sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS };
 
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
@@ -1579,15 +1579,15 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
                 const int ksc = s >> 1;
                 const int sh  = 16 * (s & 1);
                 const int sc_p[2] = {
-                    gsq_rp_unpack_q3k_sc(s0_0, s0_1, s0_2, ksc) >> sh,
-                    gsq_rp_unpack_q3k_sc(s1_0, s1_1, s1_2, ksc) >> sh,
+                    soa_rp_unpack_q3k_sc(s0_0, s0_1, s0_2, ksc) >> sh,
+                    soa_rp_unpack_q3k_sc(s1_0, s1_1, s1_2, ksc) >> sh,
                 };
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int qu0 = (int) (((ql[r][n][0] >> (2 * j)) & 0x03030303u) | (((qh[r][0] >> s) & 0x01010101u) << 2));
                     const int qu1 = (int) (((ql[r][n][1] >> (2 * j)) & 0x03030303u) | (((qh[r][1] >> s) & 0x01010101u) << 2));
-                    r_qs[r][8 * s + t + 0] = (int) gsq_rp_q3k_apply_sc((int) (int8_t) sc_p[r], qu0);
-                    r_qs[r][8 * s + t + 4] = (int) gsq_rp_q3k_apply_sc((int) (int8_t) (sc_p[r] >> 8), qu1);
+                    r_qs[r][8 * s + t + 0] = (int) soa_rp_q3k_apply_sc((int) (int8_t) sc_p[r], qu0);
+                    r_qs[r][8 * s + t + 4] = (int) soa_rp_q3k_apply_sc((int) (int8_t) (sc_p[r] >> 8), qu1);
                 }
             }
         }
@@ -1597,11 +1597,11 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = -d01.y;
         }
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-        const uint4 q00 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 q01 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint4 q10 = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        const uint4 q11 = gsq_ld_cs_u4(tile_ptr + 1536 + lane * 16);
-        const uint32_t m = gsq_ld_cs_u32(tile_ptr + 2048 + lane * 4);
+        const uint4 q00 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 q01 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint4 q10 = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        const uint4 q11 = soa_ld_cs_u4(tile_ptr + 1536 + lane * 16);
+        const uint32_t m = soa_ld_cs_u32(tile_ptr + 2048 + lane * 4);
         const uint32_t sl0 = __shfl_sync(mask, m, 0, 4);
         const uint32_t hd0 = __shfl_sync(mask, m, 1, 4);
         const uint32_t sl1 = __shfl_sync(mask, m, 2, 4);
@@ -1609,8 +1609,8 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
 
         const uint32_t q0_arr[8] = { q00.x, q00.y, q00.z, q00.w, q01.x, q01.y, q01.z, q01.w };
         const uint32_t q1_arr[8] = { q10.x, q10.y, q10.z, q10.w, q11.x, q11.y, q11.z, q11.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int2 v0 = get_int_from_table_16((int) q0_arr[s], kvalues_iq4nl);
@@ -1634,11 +1634,11 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = __half2float(*(const half *) &d1h);
         }
     } else if constexpr (type == GGML_TYPE_Q4_K) {
-        const uint4 q00 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 q01 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint4 q10 = gsq_ld_cs_u4(tile_ptr + 1024 + lane * 16);
-        const uint4 q11 = gsq_ld_cs_u4(tile_ptr + 1536 + lane * 16);
-        const uint2 hdr = gsq_ld_cs_u2(tile_ptr + 2048 + lane * 8);
+        const uint4 q00 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 q01 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint4 q10 = soa_ld_cs_u4(tile_ptr + 1024 + lane * 16);
+        const uint4 q11 = soa_ld_cs_u4(tile_ptr + 1536 + lane * 16);
+        const uint2 hdr = soa_ld_cs_u2(tile_ptr + 2048 + lane * 8);
 
         const uint32_t u0_r[2] = { __shfl_sync(mask, hdr.x, 0, 4), __shfl_sync(mask, hdr.y, 0, 4) };
         const uint32_t u1_r[2] = { __shfl_sync(mask, hdr.x, 1, 4), __shfl_sync(mask, hdr.y, 1, 4) };
@@ -1649,7 +1649,7 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             { q00.x, q00.y, q00.z, q00.w, q01.x, q01.y, q01.z, q01.w },
             { q10.x, q10.y, q10.z, q10.w, q11.x, q11.y, q11.z, q11.w },
         };
-        int * r_qs[2] = { sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS };
+        int * r_qs[2] = { sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS };
 
         auto pack_4 = [](const uint32_t nibs, const float ds, const float ms, const float id) -> int {
             const uint32_t b0 = (uint32_t) max(-127, min(127, __float2int_rn(((float) ((nibs >>  0) & 0x0Fu) * ds - ms) * id))) & 0xFFu;
@@ -1696,10 +1696,10 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             }
         }
     } else if constexpr (type == GGML_TYPE_Q2_K) {
-        const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +    0 + lane * 16);
-        const uint4 qs1 = gsq_ld_cs_u4(tile_ptr +  512 + lane * 16);
-        const uint2 scw = gsq_ld_cs_u2(tile_ptr + 1024 + lane * 8);
-        uint2 dmw = (t == 0) ? gsq_ld_cs_u2(tile_ptr + 1280 + g * 8) : make_uint2(0u, 0u);
+        const uint4 qs0 = soa_ld_cs_u4(tile_ptr +    0 + lane * 16);
+        const uint4 qs1 = soa_ld_cs_u4(tile_ptr +  512 + lane * 16);
+        const uint2 scw = soa_ld_cs_u2(tile_ptr + 1024 + lane * 8);
+        uint2 dmw = (t == 0) ? soa_ld_cs_u2(tile_ptr + 1280 + g * 8) : make_uint2(0u, 0u);
         const uint32_t dm0_u = __shfl_sync(mask, dmw.x, 0, 4);
         const uint32_t dm1_u = __shfl_sync(mask, dmw.y, 0, 4);
         const float2 dm_r[2] = { __half22float2(*(const half2 *) &dm0_u), __half22float2(*(const half2 *) &dm1_u) };
@@ -1708,7 +1708,7 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             {{ qs0.x, qs0.y }, { qs0.z, qs0.w }},
             {{ qs1.x, qs1.y }, { qs1.z, qs1.w }},
         };
-        int * r_qs[2] = { sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS };
+        int * r_qs[2] = { sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS, sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS };
 
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -1759,14 +1759,14 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             }
         }
     } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
-        const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-        const uint4 qs1 = gsq_ld_cs_u4(tile_ptr + 512 + lane * 16);
-        const uint32_t d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1024 + g * 4) : 0u;
+        const uint4 qs0 = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+        const uint4 qs1 = soa_ld_cs_u4(tile_ptr + 512 + lane * 16);
+        const uint32_t d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1024 + g * 4) : 0u;
         const int l_lo = t >> 1, l_hi = 2 + (t >> 1), odd = t & 1;
         const uint32_t smask = odd ? 0x80402010u : 0x08040201u;
         const uint32_t q_arr[8] = { qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const uint32_t i0 = __shfl_sync(mask, q_arr[s], 0, 4);
@@ -1796,12 +1796,12 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = 0.125f * d01.y;
         }
     } else if constexpr (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) {
-        // Unified sub-block rescaling into s_max (same exact formula as gsq-prefill.cuh: 300T!)
+        // Unified sub-block rescaling into s_max (sub-block max rescaling)
         constexpr uint32_t lut_max_pos = 0x00563210u; // [+16, +50, +86, 0]
         constexpr uint32_t lut_max_neg = 0x00AACEF0u; // [-16, -50, -86, 0]
         const int l_lo = t >> 1, l_hi = 2 + (t >> 1), odd = t & 1;
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 
         auto make_luts = [](const uint32_t sc_byte, uint32_t & lp0, uint32_t & ln0, uint32_t & lp1, uint32_t & ln1, int & s_max) {
             const int s0 = 2 * (int) (sc_byte & 0x0Fu) + 1;
@@ -1818,10 +1818,10 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
 
         uint32_t d_u = 0;
         if constexpr (type == GGML_TYPE_IQ2_XS) {
-            const uint4 qs0 = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-            const uint4 qs1 = gsq_ld_cs_u4(tile_ptr + 512 + lane * 16);
-            const uint32_t sc_w = gsq_ld_cs_u32(tile_ptr + 1024 + lane * 4);
-            d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1152 + g * 4) : 0u;
+            const uint4 qs0 = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+            const uint4 qs1 = soa_ld_cs_u4(tile_ptr + 512 + lane * 16);
+            const uint32_t sc_w = soa_ld_cs_u32(tile_ptr + 1024 + lane * 4);
+            d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1152 + g * 4) : 0u;
             const uint32_t smask = odd ? 0x80402010u : 0x08040201u;
             const uint32_t q_arr[8] = { qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w };
 #pragma unroll
@@ -1857,10 +1857,10 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
                 r1_qs[8 * s + t + 4] = (int) __byte_perm(lp1h, ln1h, __byte_perm(idx1h | (idx1h >> 4), 0, 0x0020));
             }
         } else {
-            const uint4 qs = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-            const uint4 sg = gsq_ld_cs_u4(tile_ptr + 512 + lane * 16);
-            const uint2 qh_sc = gsq_ld_cs_u2(tile_ptr + 1024 + lane * 8);
-            d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 1280 + g * 4) : 0u;
+            const uint4 qs = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+            const uint4 sg = soa_ld_cs_u4(tile_ptr + 512 + lane * 16);
+            const uint2 qh_sc = soa_ld_cs_u2(tile_ptr + 1024 + lane * 8);
+            d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 1280 + g * 4) : 0u;
             const uint32_t qs_arr[4] = { qs.x, qs.y, qs.z, qs.w };
             const uint32_t sg_arr[4] = { sg.x, sg.y, sg.z, sg.w };
 #pragma unroll
@@ -1911,13 +1911,13 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = (1.0f / 16.0f) * d01.y;
         }
     } else if constexpr (type == GGML_TYPE_IQ1_S) {
-        const uint4 qs = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-        const uint2 qh = gsq_ld_cs_u2(tile_ptr + 512 + lane * 8);
-        const uint32_t d_u = (t == 0) ? gsq_ld_cs_u32(tile_ptr + 768 + g * 4) : 0u;
+        const uint4 qs = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+        const uint2 qh = soa_ld_cs_u2(tile_ptr + 512 + lane * 8);
+        const uint32_t d_u = (t == 0) ? soa_ld_cs_u32(tile_ptr + 768 + g * 4) : 0u;
         const int l_lo = t >> 1, l_hi = 2 + (t >> 1), shift = 4 * (t & 1);
         const uint32_t qs_arr[4] = { qs.x, qs.y, qs.z, qs.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const int j = s >> 1, hi_s = s & 1;
@@ -1947,9 +1947,9 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
             sA_d_16[g + 8] = 0.125f * d01.y;
         }
     } else if constexpr (type == GGML_TYPE_IQ1_M) {
-        const uint4 qs = gsq_ld_cs_u4(tile_ptr +   0 + lane * 16);
-        const uint2 qh = gsq_ld_cs_u2(tile_ptr + 512 + lane * 8);
-        const uint32_t sc_lane = gsq_ld_cs_u32(tile_ptr + 768 + lane * 4);
+        const uint4 qs = soa_ld_cs_u4(tile_ptr +   0 + lane * 16);
+        const uint2 qh = soa_ld_cs_u2(tile_ptr + 512 + lane * 8);
+        const uint32_t sc_lane = soa_ld_cs_u32(tile_ptr + 768 + lane * 4);
         const uint32_t sc_t[4] = {
             __shfl_sync(mask, sc_lane, 0, 4),
             __shfl_sync(mask, sc_lane, 1, 4),
@@ -1958,8 +1958,8 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
         };
         const int l_lo = t >> 1, l_hi = 2 + (t >> 1), shift = 4 * (t & 1);
         const uint32_t qs_arr[4] = { qs.x, qs.y, qs.z, qs.w };
-        int * r0_qs = sA_qs_16 + (g + 0) * GSQ_RP_PF_STRIDE_QS;
-        int * r1_qs = sA_qs_16 + (g + 8) * GSQ_RP_PF_STRIDE_QS;
+        int * r0_qs = sA_qs_16 + (g + 0) * SOA_RP_PF_STRIDE_QS;
+        int * r1_qs = sA_qs_16 + (g + 8) * SOA_RP_PF_STRIDE_QS;
 
         auto pack_scaled = [](const uint32_t nibs, const bool neg_d, const float scale12) -> int {
             const float off = neg_d ? -9.0f : -7.0f;
@@ -2021,7 +2021,7 @@ static __device__ __forceinline__ void gsq_rp_decode_tile_to_sA(
 }
 
 template <ggml_type type, bool has_lora = false, int SWZ = 8>
-static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
+static __global__ void __launch_bounds__(128, 2) soa_repack_mul_mat_prefill(
         const char        * __restrict__ x,
         const u4_act_p2_q * __restrict__ act_q,
         const u4_act_p2_s * __restrict__ act_s,
@@ -2036,15 +2036,15 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
     constexpr int NCG_W      = 4;
     constexpr int NCG_BLK    = WN * NCG_W; // 16 (128 cols)
     constexpr int NTHREADS   = WN * 32;    // 128
-    constexpr int tile_bytes = gsq_rp_tile_bytes(type);
-    constexpr int lut_bytes  = gsq_rp_lut_bytes(type);
+    constexpr int tile_bytes = soa_rp_tile_bytes(type);
+    constexpr int lut_bytes  = soa_rp_lut_bytes(type);
     constexpr bool has_ls    = (type != GGML_TYPE_Q3_K && type != GGML_TYPE_Q2_K && type != GGML_TYPE_Q4_K);
 
     extern __shared__ __align__(16) char smem_raw[];
     int      * const sA_qs = (int      *) smem_raw;
-    int8_t   * const sA_ls = (int8_t   *) (smem_raw + GSQ_RP_PF_QS_BYTES);
-    float    * const sA_d  = (float    *) (smem_raw + GSQ_RP_PF_QS_BYTES + GSQ_RP_PF_LS_BYTES);
-    uint32_t * const s_lut = (uint32_t *) (smem_raw + GSQ_RP_PF_QS_BYTES + GSQ_RP_PF_LS_BYTES + GSQ_RP_PF_D_BYTES);
+    int8_t   * const sA_ls = (int8_t   *) (smem_raw + SOA_RP_PF_QS_BYTES);
+    float    * const sA_d  = (float    *) (smem_raw + SOA_RP_PF_QS_BYTES + SOA_RP_PF_LS_BYTES);
+    uint32_t * const s_lut = (uint32_t *) (smem_raw + SOA_RP_PF_QS_BYTES + SOA_RP_PF_LS_BYTES + SOA_RP_PF_D_BYTES);
 
     const int lin    = blockIdx.y * gridDim.x + blockIdx.x;
     const int gid    = lin / (SWZ * nsets);
@@ -2059,7 +2059,7 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
     const int g    = lane >> 2;
     const int t    = lane & 3;
 
-    const int blk_row0  = by * GSQ_RP_PF_M_OUT;
+    const int blk_row0  = by * SOA_RP_PF_M_OUT;
     const int ntiles_x  = nrows_x / 16;
     const int my_tile   = min(by * 4 + wn, ntiles_x - 1);
     const int ncg_total = nsets * NCG_BLK;
@@ -2068,7 +2068,7 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
     const u4_act_p2_s * as_base = act_s + (int64_t) bx * NCG_BLK + wn * NCG_W;
 
     if constexpr (lut_bytes > 0) {
-        gsq_rp_stage_luts<type>(s_lut, tid, NTHREADS);
+        soa_rp_stage_luts<type>(s_lut, tid, NTHREADS);
     }
 
     float lb[NT][2];
@@ -2092,9 +2092,9 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
     const char * my_tile_base = x + (int64_t) my_tile * nu * tile_bytes;
 
     for (int u = 0; u < nu; ++u) {
-        gsq_rp_decode_tile_to_sA<type>(
+        soa_rp_decode_tile_to_sA<type>(
             my_tile_base + (int64_t) u * tile_bytes,
-            sA_qs + wn * 16 * GSQ_RP_PF_STRIDE_QS,
+            sA_qs + wn * 16 * SOA_RP_PF_STRIDE_QS,
             sA_ls + wn * 16 * 8,
             sA_d  + wn * 16,
             s_lut);
@@ -2122,7 +2122,7 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 tile<16, 8, int> A;
-                load_ldmatrix(A, sA_qs + (k * 16) * GSQ_RP_PF_STRIDE_QS + s0 * 8, GSQ_RP_PF_STRIDE_QS);
+                load_ldmatrix(A, sA_qs + (k * 16) * SOA_RP_PF_STRIDE_QS + s0 * 8, SOA_RP_PF_STRIDE_QS);
                 if constexpr (!has_ls) {
 #pragma unroll
                     for (int c = 0; c < NCG_W; ++c) {
@@ -2147,7 +2147,7 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 tile<16, 8, int> A;
-                load_ldmatrix(A, sA_qs + (k * 16) * GSQ_RP_PF_STRIDE_QS + s1 * 8, GSQ_RP_PF_STRIDE_QS);
+                load_ldmatrix(A, sA_qs + (k * 16) * SOA_RP_PF_STRIDE_QS + s1 * 8, SOA_RP_PF_STRIDE_QS);
                 if constexpr (!has_ls) {
 #pragma unroll
                     for (int c = 0; c < NCG_W; ++c) {
@@ -2199,12 +2199,12 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
         __syncthreads();
     }
 
-    constexpr int STRIDE_R  = GSQ_RP_PF_M_OUT + 4;
+    constexpr int STRIDE_R  = SOA_RP_PF_M_OUT + 4;
     constexpr int PASSES    = 2;
-    constexpr int PASS_COLS = GSQ_RP_PF_N_OUT / PASSES;
+    constexpr int PASS_COLS = SOA_RP_PF_N_OUT / PASSES;
     float * const sOut = (float *) smem_raw;
 
-    const int blk_col0  = bx * GSQ_RP_PF_N_OUT;
+    const int blk_col0  = bx * SOA_RP_PF_N_OUT;
     const int warp_col0 = wn * NCG_W * 8;
 
 #pragma unroll
@@ -2228,9 +2228,9 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
             }
         }
         __syncthreads();
-        constexpr int VECS_PER_COL = GSQ_RP_PF_M_OUT / 4;
+        constexpr int VECS_PER_COL = SOA_RP_PF_M_OUT / 4;
         constexpr int TOTAL_VECS   = PASS_COLS * VECS_PER_COL;
-        const bool full_m = (blk_row0 + GSQ_RP_PF_M_OUT <= nrows_x);
+        const bool full_m = (blk_row0 + SOA_RP_PF_M_OUT <= nrows_x);
 #pragma unroll
         for (int i = 0; i < TOTAL_VECS / NTHREADS; ++i) {
             const int idx = i * NTHREADS + tid;
@@ -2260,7 +2260,7 @@ static __global__ void __launch_bounds__(128, 2) gsq_repack_mul_mat_prefill(
 //    Eliminates 19968xN FP32 ffn_swiglu write + read + u4_quantize_p2 + k_lora_r1_dot!
 // ============================================================================
 
-static __global__ void __launch_bounds__(256) gsq_swiglu_quantize_p2(
+static __global__ void __launch_bounds__(256) soa_swiglu_quantize_p2(
         const float * __restrict__ gate, const float * __restrict__ up,
         const int64_t stride_g, const int64_t stride_u,
         const float * __restrict__ lora_a,
@@ -2291,77 +2291,77 @@ static __global__ void __launch_bounds__(256) gsq_swiglu_quantize_p2(
 // 6. Thread-safe Per-Device In-Place Repack Registry (evicted on buffer free)
 // ============================================================================
 
-struct gsq_repack_entry {
+struct soa_repack_entry {
     uintptr_t ptr;
     size_t    nbytes;
     ggml_type type;
 };
 
-static std::mutex & gsq_repack_mutex() {
+static std::mutex & soa_repack_mutex() {
     static std::mutex m;
     return m;
 }
 
-static std::unordered_map<int, std::vector<gsq_repack_entry>> & gsq_repack_table() {
-    static std::unordered_map<int, std::vector<gsq_repack_entry>> tbl;
+static std::unordered_map<int, std::vector<soa_repack_entry>> & soa_repack_table() {
+    static std::unordered_map<int, std::vector<soa_repack_entry>> tbl;
     return tbl;
 }
 
-static bool gsq_repack_enabled() {
+static bool soa_repack_enabled() {
     static const bool en = []() {
-        const char * e = getenv("GLIMMER_GSQ_REPACK");
+        const char * e = getenv("SOA_REPACK");
         return !(e && e[0] == '0' && e[1] == '\0');
     }();
     return en;
 }
 
-static bool gsq_repack_force_any_buf() {
+static bool soa_repack_force_any_buf() {
     static const bool en = []() {
-        const char * e = getenv("GLIMMER_GSQ_REPACK_ANY");
+        const char * e = getenv("SOA_REPACK_ANY");
         return e && e[0] == '1';
     }();
     return en;
 }
 
-static bool gsq_repack_is_repacked(const int device, const void * ptr) {
+static bool soa_repack_is_repacked(const int device, const void * ptr) {
     const uintptr_t p = (uintptr_t) ptr;
-    std::lock_guard<std::mutex> lk(gsq_repack_mutex());
-    const auto it = gsq_repack_table().find(device);
-    if (it == gsq_repack_table().end()) return false;
+    std::lock_guard<std::mutex> lk(soa_repack_mutex());
+    const auto it = soa_repack_table().find(device);
+    if (it == soa_repack_table().end()) return false;
     for (const auto & e : it->second) {
         if (e.ptr == p) return true;
     }
     return false;
 }
 
-static bool gsq_repack_lmhead_enabled() {
+static bool soa_repack_lmhead_enabled() {
     static const bool enabled = []() {
-        const char * e = getenv("GLIMMER_GSQ_REPACK_LMHEAD");
+        const char * e = getenv("SOA_REPACK_LMHEAD");
         return !e || !e[0] || atoi(e) != 0;
     }();
     return enabled;
 }
 
-static std::unordered_map<int, std::unordered_set<uintptr_t>> & gsq_repack_tied_table() {
+static std::unordered_map<int, std::unordered_set<uintptr_t>> & soa_repack_tied_table() {
     static std::unordered_map<int, std::unordered_set<uintptr_t>> tbl;
     return tbl;
 }
 
-static bool gsq_repack_is_tied_embd(const void * ptr) {
+static bool soa_repack_is_tied_embd(const void * ptr) {
     if (!ptr) return false;
-    std::lock_guard<std::mutex> lk(gsq_repack_mutex());
+    std::lock_guard<std::mutex> lk(soa_repack_mutex());
     const uintptr_t p = (uintptr_t) ptr;
-    for (const auto & kv : gsq_repack_tied_table()) {
+    for (const auto & kv : soa_repack_tied_table()) {
         if (kv.second.count(p)) return true;
     }
     return false;
 }
 
-static bool gsq_repack_eligible(const ggml_tensor * src0, const int cc) {
-    if (!gsq_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+static bool soa_repack_eligible(const ggml_tensor * src0, const int cc) {
+    if (!soa_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return false;
     }
-    if (gsq_rp_unit_size(src0->type) == 0) {
+    if (soa_rp_unit_size(src0->type) == 0) {
         return false;
     }
     if (src0->view_src != nullptr || src0->ne[2] != 1 || src0->ne[3] != 1) {
@@ -2373,13 +2373,13 @@ static bool gsq_repack_eligible(const ggml_tensor * src0, const int cc) {
     if (src0->nb[0] != ggml_type_size(src0->type) || !ggml_is_contiguous(src0)) {
         return false;
     }
-    if (strcmp(src0->name, "token_embd.weight") == 0 || gsq_repack_is_tied_embd(src0->data)) {
+    if (strcmp(src0->name, "token_embd.weight") == 0 || soa_repack_is_tied_embd(src0->data)) {
         return false;
     }
-    if (strcmp(src0->name, "output.weight") == 0 && !gsq_repack_lmhead_enabled()) {
+    if (strcmp(src0->name, "output.weight") == 0 && !soa_repack_lmhead_enabled()) {
         return false;
     }
-    if (!gsq_repack_force_any_buf()) {
+    if (!soa_repack_force_any_buf()) {
         if (!src0->buffer || ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
                 (src0->flags & GGML_TENSOR_FLAG_PARAM)) {
             return false;
@@ -2388,20 +2388,20 @@ static bool gsq_repack_eligible(const ggml_tensor * src0, const int cc) {
     return ((uintptr_t) src0->data % 16) == 0;
 }
 
-void ggml_cuda_gsq_repack_evict_range(const int device, void * ptr, const size_t size) {
+void ggml_cuda_soa_repack_evict_range(const int device, void * ptr, const size_t size) {
     if (!ptr || size == 0) return;
     const uintptr_t lo = (uintptr_t) ptr;
     const uintptr_t hi = lo + size;
-    std::lock_guard<std::mutex> lk(gsq_repack_mutex());
-    auto it = gsq_repack_table().find(device);
-    if (it != gsq_repack_table().end()) {
+    std::lock_guard<std::mutex> lk(soa_repack_mutex());
+    auto it = soa_repack_table().find(device);
+    if (it != soa_repack_table().end()) {
         auto & vec = it->second;
-        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const gsq_repack_entry & e) {
+        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const soa_repack_entry & e) {
             return e.ptr >= lo && e.ptr < hi;
         }), vec.end());
     }
-    auto it_t = gsq_repack_tied_table().find(device);
-    if (it_t != gsq_repack_tied_table().end()) {
+    auto it_t = soa_repack_tied_table().find(device);
+    if (it_t != soa_repack_tied_table().end()) {
         for (auto s = it_t->second.begin(); s != it_t->second.end(); ) {
             if (*s >= lo && *s < hi) {
                 s = it_t->second.erase(s);
@@ -2412,8 +2412,8 @@ void ggml_cuda_gsq_repack_evict_range(const int device, void * ptr, const size_t
     }
 }
 
-static void gsq_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
-    if (src0->type == GGML_TYPE_Q8_0 || gsq_repack_is_repacked(ctx.device, src0->data)) {
+static void soa_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
+    if (src0->type == GGML_TYPE_Q8_0 || soa_repack_is_repacked(ctx.device, src0->data)) {
         return;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -2421,7 +2421,7 @@ static void gsq_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_ASSERT(cap == cudaStreamCaptureStatusNone);
     const int nu         = (int) (src0->ne[0] / QK_K);
     const int tiles      = (int) (src0->ne[1] / 16);
-    const size_t t_bytes = (size_t) nu * gsq_rp_tile_bytes(src0->type);
+    const size_t t_bytes = (size_t) nu * soa_rp_tile_bytes(src0->type);
     const size_t nbytes  = (size_t) tiles * t_bytes;
     // Chunked <= 16 MiB in-place repack: each 16-row tile slice occupies the exact same contiguous byte range
     // before and after repacking, so even a 717 MiB IQ4_XS output.weight adds 0 MiB peak VRAM!
@@ -2435,25 +2435,25 @@ static void gsq_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
         char       * dst_chunk = (char *)       src0->data + (size_t)  t0 * t_bytes;
         const dim3 grid(nt, nu, 1);
         switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   gsq_repack_tile_kernel<GGML_TYPE_IQ3_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ3_XXS: gsq_repack_tile_kernel<GGML_TYPE_IQ3_XXS><<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_Q3_K:    gsq_repack_tile_kernel<GGML_TYPE_Q3_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ4_XS:  gsq_repack_tile_kernel<GGML_TYPE_IQ4_XS> <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_Q4_K:    gsq_repack_tile_kernel<GGML_TYPE_Q4_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_Q2_K:    gsq_repack_tile_kernel<GGML_TYPE_Q2_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ2_S:   gsq_repack_tile_kernel<GGML_TYPE_IQ2_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ2_XS:  gsq_repack_tile_kernel<GGML_TYPE_IQ2_XS> <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ2_XXS: gsq_repack_tile_kernel<GGML_TYPE_IQ2_XXS><<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ1_S:   gsq_repack_tile_kernel<GGML_TYPE_IQ1_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
-            case GGML_TYPE_IQ1_M:   gsq_repack_tile_kernel<GGML_TYPE_IQ1_M>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ3_S:   soa_repack_tile_kernel<GGML_TYPE_IQ3_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ3_XXS: soa_repack_tile_kernel<GGML_TYPE_IQ3_XXS><<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_Q3_K:    soa_repack_tile_kernel<GGML_TYPE_Q3_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ4_XS:  soa_repack_tile_kernel<GGML_TYPE_IQ4_XS> <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_Q4_K:    soa_repack_tile_kernel<GGML_TYPE_Q4_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_Q2_K:    soa_repack_tile_kernel<GGML_TYPE_Q2_K>   <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ2_S:   soa_repack_tile_kernel<GGML_TYPE_IQ2_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ2_XS:  soa_repack_tile_kernel<GGML_TYPE_IQ2_XS> <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ2_XXS: soa_repack_tile_kernel<GGML_TYPE_IQ2_XXS><<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ1_S:   soa_repack_tile_kernel<GGML_TYPE_IQ1_S>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
+            case GGML_TYPE_IQ1_M:   soa_repack_tile_kernel<GGML_TYPE_IQ1_M>  <<<grid, block, 0, stream>>>(src_chunk, scratch.get(), nu, (int64_t) src0->nb[1]); break;
             default: return;
         }
         CUDA_CHECK(cudaMemcpyAsync(dst_chunk, scratch.get(), (size_t) nt * t_bytes, cudaMemcpyDeviceToDevice, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    std::lock_guard<std::mutex> lk(gsq_repack_mutex());
-    gsq_repack_table()[ctx.device].push_back({ (uintptr_t) src0->data, nbytes, src0->type });
+    std::lock_guard<std::mutex> lk(soa_repack_mutex());
+    soa_repack_table()[ctx.device].push_back({ (uintptr_t) src0->data, nbytes, src0->type });
 }
 
 // ============================================================================
@@ -2464,7 +2464,7 @@ static void gsq_repack_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 template <int ncg>
 __launch_bounds__(64, 6)
-static __global__ void gsq_q8_0_p2_splitk(
+static __global__ void soa_q8_0_p2_splitk(
         const char        * __restrict__ x,
         const int64_t                    stride_row_x,
         const u4_act_p2_q * __restrict__ act_q,
@@ -2483,8 +2483,8 @@ static __global__ void gsq_q8_0_p2_splitk(
     const int wk       = k_part * nw + iw;
     const int w_step   = split_k * nw;
 
-    const char * r0_base = x + (int64_t) (tile_row * GSQ_RP_NROWS + g + 0) * stride_row_x;
-    const char * r1_base = x + (int64_t) (tile_row * GSQ_RP_NROWS + g + 8) * stride_row_x;
+    const char * r0_base = x + (int64_t) (tile_row * SOA_RP_NROWS + g + 0) * stride_row_x;
+    const char * r1_base = x + (int64_t) (tile_row * SOA_RP_NROWS + g + 8) * stride_row_x;
 
     float sum[ncg][4] = {{0.0f}};
     for (int iu = wk; iu < nu; iu += w_step) {
@@ -2555,14 +2555,14 @@ static __global__ void gsq_q8_0_p2_splitk(
         sum_flat[i] += s_red[i][lane];
     }
 
-    const int row0 = tile_row * GSQ_RP_NROWS;
+    const int row0 = tile_row * SOA_RP_NROWS;
     if (split_k == 1) {
 #pragma unroll
         for (int c = 0; c < ncg; ++c) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int i = row0 + tile<16, 8, int>::get_i(l);
-                const int j = c * GSQ_RP_NCOLS + tile<16, 8, int>::get_j(l);
+                const int j = c * SOA_RP_NCOLS + tile<16, 8, int>::get_j(l);
                 if (i < nrows_x && j < ncols_dst) {
                     dst_or_partial[(int64_t) j * stride_col_dst + i] = sum[c][l];
                 }
@@ -2575,7 +2575,7 @@ static __global__ void gsq_q8_0_p2_splitk(
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const int i = row0 + tile<16, 8, int>::get_i(l);
-                const int j = c * GSQ_RP_NCOLS + tile<16, 8, int>::get_j(l);
+                const int j = c * SOA_RP_NCOLS + tile<16, 8, int>::get_j(l);
                 if (i < nrows_x && j < ncols_dst) {
                     p_base[(int64_t) j * nrows_x + i] = sum[c][l];
                 }
@@ -2588,7 +2588,7 @@ static __global__ void gsq_q8_0_p2_splitk(
 #endif
 }
 
-static __global__ void __launch_bounds__(256) gsq_q8_0_p2_reduce(
+static __global__ void __launch_bounds__(256) soa_q8_0_p2_reduce(
         const float * __restrict__ partial,
         float       * __restrict__ dst,
         const int nrows_x, const int ncols_dst, const int stride_col_dst, const int split_k) {
@@ -2605,13 +2605,13 @@ static __global__ void __launch_bounds__(256) gsq_q8_0_p2_reduce(
     dst[(int64_t) j * stride_col_dst + i] = acc;
 }
 
-static void launch_gsq_q8_0_p2_decode(
+static void launch_soa_q8_0_p2_decode(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         float * dst_ptr, const int ncols_dst, const int stride_col_dst, const int ncg, cudaStream_t stream) {
     const int nu      = (int) (src0->ne[0] / QK_K);
     const int nrows_x = (int) src0->ne[1];
-    const int ntiles  = nrows_x / GSQ_RP_NROWS;
+    const int ntiles  = nrows_x / SOA_RP_NROWS;
     const int split_k = std::min(nu, std::max(1, 128 / std::max(1, ntiles)));
     const char * x    = (const char *) src0->data;
     const int64_t sx  = (int64_t) src0->nb[1];
@@ -2625,20 +2625,20 @@ static void launch_gsq_q8_0_p2_decode(
     const dim3 grid(ntiles, split_k, 1);
     const dim3 block(WARP_SIZE, 2, 1);
     switch (ncg) {
-        case 1: gsq_q8_0_p2_splitk<1><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
-        case 2: gsq_q8_0_p2_splitk<2><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
-        case 3: gsq_q8_0_p2_splitk<3><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
-        case 4: gsq_q8_0_p2_splitk<4><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
-        default: GGML_ABORT("unsupported ncg for gsq_q8_0_p2");
+        case 1: soa_q8_0_p2_splitk<1><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
+        case 2: soa_q8_0_p2_splitk<2><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
+        case 3: soa_q8_0_p2_splitk<3><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
+        case 4: soa_q8_0_p2_splitk<4><<<grid, block, 0, stream>>>(x, sx, act_q, act_s, out_ptr, nu, nrows_x, ncols_dst, stride_col_dst, split_k); break;
+        default: GGML_ABORT("unsupported ncg for soa_q8_0_p2");
     }
     if (split_k > 1) {
         const int total = nrows_x * ncols_dst;
-        gsq_q8_0_p2_reduce<<<(total + 255) / 256, 256, 0, stream>>>(partial.get(), dst_ptr, nrows_x, ncols_dst, stride_col_dst, split_k);
+        soa_q8_0_p2_reduce<<<(total + 255) / 256, 256, 0, stream>>>(partial.get(), dst_ptr, nrows_x, ncols_dst, stride_col_dst, split_k);
     }
 }
 
-void ggml_cuda_gsq_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
-    gsq_repack_ensure(ctx, src0, ctx.stream());
+void ggml_cuda_soa_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
+    soa_repack_ensure(ctx, src0, ctx.stream());
 }
 
 // ============================================================================
@@ -2647,14 +2647,14 @@ void ggml_cuda_gsq_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const g
 //     Reads only active units via ld.global.cs with 2-stage register pipelining.
 // ============================================================================
 
-struct gsq_rp_part_units {
+struct soa_rp_part_units {
     int     n_units;
     uint8_t u[32];
 };
 
 template <int ncg>
 __launch_bounds__(4 * WARP_SIZE, ncg <= 3 ? 3 : 2)
-static __global__ void gsq_repack_iq4_xs_part_kernel(
+static __global__ void soa_repack_iq4_xs_part_kernel(
         const char        * __restrict__ x,
         const u4_act_p2_q * __restrict__ act_q,
         const u4_act_p2_s * __restrict__ act_s,
@@ -2662,16 +2662,16 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
         const d2_row      * __restrict__ rows,
         const float       * __restrict__ coef,
         d2_max            * __restrict__ maxima,
-        const __grid_constant__ gsq_rp_part_units pu,
+        const __grid_constant__ soa_rp_part_units pu,
         const int nu, const int nrows_x, const int ncols_dst, const int ncg_total) {
 #if defined(TURING_MMA_AVAILABLE)
     constexpr int nwarps     = 4;
-    constexpr int tile_bytes = gsq_rp_tile_bytes(GGML_TYPE_IQ4_XS);
+    constexpr int tile_bytes = soa_rp_tile_bytes(GGML_TYPE_IQ4_XS);
     const int lane     = threadIdx.x;
     const int wid      = threadIdx.y;
     const int g        = lane >> 2;
     const int t        = lane & 3;
-    const int ntiles   = nrows_x / GSQ_RP_NROWS;
+    const int ntiles   = nrows_x / SOA_RP_NROWS;
     const int tile_row = blockIdx.x * nwarps + wid;
     const int cg0      = blockIdx.y * ncg;
     const bool active  = tile_row < ntiles;
@@ -2680,14 +2680,14 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
 
     float sum[ncg][4] = {{0.0f}};
     if (active && pu.n_units > 0) {
-        gsq_rp_tile_regs<GGML_TYPE_IQ4_XS> cur = gsq_rp_load_tile<GGML_TYPE_IQ4_XS>(tile_base + (int64_t) pu.u[0] * tile_bytes);
+        soa_rp_tile_regs<GGML_TYPE_IQ4_XS> cur = soa_rp_load_tile<GGML_TYPE_IQ4_XS>(tile_base + (int64_t) pu.u[0] * tile_bytes);
         for (int idx = 0; idx < pu.n_units; ++idx) {
-            gsq_rp_tile_regs<GGML_TYPE_IQ4_XS> nxt;
+            soa_rp_tile_regs<GGML_TYPE_IQ4_XS> nxt;
             if (idx + 1 < pu.n_units) {
-                nxt = gsq_rp_load_tile<GGML_TYPE_IQ4_XS>(tile_base + (int64_t) pu.u[idx + 1] * tile_bytes);
+                nxt = soa_rp_load_tile<GGML_TYPE_IQ4_XS>(tile_base + (int64_t) pu.u[idx + 1] * tile_bytes);
             }
             const int iu = pu.u[idx];
-            gsq_rp_vec_dot_p2<GGML_TYPE_IQ4_XS, ncg, false>(
+            soa_rp_vec_dot_p2<GGML_TYPE_IQ4_XS, ncg, false>(
                 cur,
                 act_q + (int64_t) iu * ncg_total + cg0,
                 act_s + (int64_t) iu * ncg_total + cg0,
@@ -2698,7 +2698,7 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
         }
     }
 
-    const int row0 = tile_row * GSQ_RP_NROWS;
+    const int row0 = tile_row * SOA_RP_NROWS;
     const int i0   = row0 + g;
     const int i1   = row0 + g + 8;
     const d2_row r0 = rows[min(i0, nrows_x - 1)];
@@ -2709,7 +2709,7 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
     for (int c = 0; c < ncg; ++c) {
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
-            const int col = (cg0 + c) * GSQ_RP_NCOLS + 2 * t + p;
+            const int col = (cg0 + c) * SOA_RP_NCOLS + 2 * t + p;
             float cf[6] = {};
             if (col < ncols_dst) {
                 *(float4 *) cf       = *(const float4 *) (coef + col * 8);
@@ -2747,7 +2747,7 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
         for (int c = 0; c < ncg; ++c) {
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
-                const int col = (cg0 + c) * GSQ_RP_NCOLS + 2 * t + p;
+                const int col = (cg0 + c) * SOA_RP_NCOLS + 2 * t + p;
                 if (col < ncols_dst) {
                     const int slot = c * 8 + 2 * t + p;
                     d2_max best = s_max[slot];
@@ -2767,7 +2767,7 @@ static __global__ void gsq_repack_iq4_xs_part_kernel(
 #endif
 }
 
-void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
+void ggml_cuda_soa_repack_iq4_xs_mul_mat_part(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const uint32_t units,
         const d2_row * rows, const float * coef, d2_max * maxima) {
     const ggml_tensor * src0 = dst->src[0];
@@ -2776,14 +2776,14 @@ void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
     GGML_ASSERT(src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[1] <= 64);
 
     cudaStream_t stream = ctx.stream();
-    gsq_repack_ensure(ctx, src0, stream);
+    soa_repack_ensure(ctx, src0, stream);
 
     const int nu        = (int) (src0->ne[0] / QK_K);
     const int ncols     = (int) src1->ne[1];
     const int nrows_x   = (int) src0->ne[1];
-    const int ncg_total = (ncols + GSQ_RP_NCOLS - 1) / GSQ_RP_NCOLS;
+    const int ncg_total = (ncols + SOA_RP_NCOLS - 1) / SOA_RP_NCOLS;
 
-    gsq_rp_part_units pu = {};
+    soa_rp_part_units pu = {};
     for (int u = 0; u < nu; ++u) {
         if ((units >> u) & 1u) {
             pu.u[pu.n_units++] = (uint8_t) u;
@@ -2799,17 +2799,17 @@ void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
     const int n_groups = (nrows_x + 63) / 64;
     const dim3 block(WARP_SIZE, 4, 1);
     if (ncg_total == 1) {
-        gsq_repack_iq4_xs_part_kernel<1><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
+        soa_repack_iq4_xs_part_kernel<1><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
             (const char *) src0->data, act_q.get(), act_s.get(), (float *) dst->data, rows, coef, maxima, pu, nu, nrows_x, ncols, ncg_total);
     } else if (ncg_total == 2) {
-        gsq_repack_iq4_xs_part_kernel<2><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
+        soa_repack_iq4_xs_part_kernel<2><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
             (const char *) src0->data, act_q.get(), act_s.get(), (float *) dst->data, rows, coef, maxima, pu, nu, nrows_x, ncols, ncg_total);
     } else if (ncg_total == 3) {
-        gsq_repack_iq4_xs_part_kernel<3><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
+        soa_repack_iq4_xs_part_kernel<3><<<dim3(n_groups, 1, 1), block, 0, stream>>>(
             (const char *) src0->data, act_q.get(), act_s.get(), (float *) dst->data, rows, coef, maxima, pu, nu, nrows_x, ncols, ncg_total);
     } else {
         const int n_slices = (ncg_total + 3) / 4;
-        gsq_repack_iq4_xs_part_kernel<4><<<dim3(n_groups, n_slices, 1), block, 0, stream>>>(
+        soa_repack_iq4_xs_part_kernel<4><<<dim3(n_groups, n_slices, 1), block, 0, stream>>>(
             (const char *) src0->data, act_q.get(), act_s.get(), (float *) dst->data, rows, coef, maxima, pu, nu, nrows_x, ncols, ncg_total);
     }
 }
@@ -2819,96 +2819,96 @@ void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
 // ============================================================================
 
 template <ggml_type type, int nw, int nv, bool has_lora, ggml_type type_dst>
-static void launch_gsq_repack_decode_cfg(
-        const gsq_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+static void launch_soa_repack_decode_cfg(
+        const soa_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
         const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
-    const int lut_b  = gsq_rp_lut_bytes(type);
+    const int lut_b  = soa_rp_lut_bytes(type);
     const int red_b  = nv * (nw - 1) * ncg * 4 * WARP_SIZE * (int) sizeof(float);
     const int smem   = lut_b > red_b ? lut_b : red_b;
     const int ntiles = mats.tile_end[mats.n - 1];
     const dim3 grid((ntiles + nv - 1) / nv, 1, 1);
     const dim3 block(WARP_SIZE, nw * nv, 1);
     switch (ncg) {
-        case 1: gsq_repack_mul_mat_few<type, 1, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
-        case 2: gsq_repack_mul_mat_few<type, 2, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
-        case 3: gsq_repack_mul_mat_few<type, 3, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
-        case 4: gsq_repack_mul_mat_few<type, 4, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
-        default: GGML_ABORT("unsupported ncg for gsq_repack");
+        case 1: soa_repack_mul_mat_few<type, 1, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 2: soa_repack_mul_mat_few<type, 2, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 3: soa_repack_mul_mat_few<type, 3, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        case 4: soa_repack_mul_mat_few<type, 4, nw, nv, has_lora, type_dst><<<grid, block, smem, stream>>>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst); break;
+        default: GGML_ABORT("unsupported ncg for soa_repack");
     }
 }
 
 template <ggml_type type, bool has_lora>
-static void launch_gsq_repack_decode_t(
-        const gsq_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
+static void launch_soa_repack_decode_t(
+        const soa_rp_mats & mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
         const ggml_type type_dst, const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
-    const int total_rows = mats.tile_end[mats.n - 1] * GSQ_RP_NROWS;
+    const int total_rows = mats.tile_end[mats.n - 1] * SOA_RP_NROWS;
     const bool use_2x2   = (total_rows >= 12288) || (total_rows >= 4096 && nu >= 48);
     const bool use_2x1   = !use_2x2 && (total_rows >= 4096);
     if constexpr (has_lora) {
         GGML_ASSERT(type_dst == GGML_TYPE_F32);
         if (use_2x2) {
-            launch_gsq_repack_decode_cfg<type, 2, 2, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 2, 2, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         } else if (use_2x1) {
-            launch_gsq_repack_decode_cfg<type, 2, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 2, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         } else {
-            launch_gsq_repack_decode_cfg<type, 4, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 4, 1, true, GGML_TYPE_F32>(mats, act_q, act_s, lora_b, lora_scale, nu, ncols_dst, ncg, stream);
         }
     } else if (type_dst == GGML_TYPE_F32) {
         if (total_rows >= 65536) {
-            launch_gsq_repack_decode_cfg<type, 1, 4, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 1, 4, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else if (use_2x2) {
-            launch_gsq_repack_decode_cfg<type, 2, 2, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 2, 2, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else if (use_2x1) {
-            launch_gsq_repack_decode_cfg<type, 2, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 2, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         } else {
-            launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
+            launch_soa_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_F32>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
         }
     } else {
-        launch_gsq_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_BF16>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
+        launch_soa_repack_decode_cfg<type, 4, 1, false, GGML_TYPE_BF16>(mats, act_q, act_s, nullptr, 0.0f, nu, ncols_dst, ncg, stream);
     }
 }
 
-static void launch_gsq_repack_decode_mats(
-        const ggml_type src0_type, const gsq_rp_mats & mats,
+static void launch_soa_repack_decode_mats(
+        const ggml_type src0_type, const soa_rp_mats & mats,
         const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
         const ggml_type type_dst, const int nu, const int ncols_dst, const int ncg, cudaStream_t stream) {
     if (lora_b != nullptr) {
         switch (src0_type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
-            default: GGML_ABORT("unsupported type for gsq_repack decode+lora");
+            case GGML_TYPE_IQ3_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ3_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_soa_repack_decode_t<GGML_TYPE_IQ3_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q3_K:    launch_soa_repack_decode_t<GGML_TYPE_Q3_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_soa_repack_decode_t<GGML_TYPE_IQ4_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q4_K:    launch_soa_repack_decode_t<GGML_TYPE_Q4_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q2_K:    launch_soa_repack_decode_t<GGML_TYPE_Q2_K,    true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ2_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_soa_repack_decode_t<GGML_TYPE_IQ2_XS,  true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_soa_repack_decode_t<GGML_TYPE_IQ2_XXS, true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ1_S,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_soa_repack_decode_t<GGML_TYPE_IQ1_M,   true>(mats, act_q, act_s, lora_b, lora_scale, type_dst, nu, ncols_dst, ncg, stream); break;
+            default: GGML_ABORT("unsupported type for soa_repack decode+lora");
         }
     } else {
         switch (src0_type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ3_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ3_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q3_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ4_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q4_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_decode_t<GGML_TYPE_Q2_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ2_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_decode_t<GGML_TYPE_IQ2_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_decode_t<GGML_TYPE_IQ1_M,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
-            default: GGML_ABORT("unsupported type for gsq_repack decode");
+            case GGML_TYPE_IQ3_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ3_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_soa_repack_decode_t<GGML_TYPE_IQ3_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q3_K:    launch_soa_repack_decode_t<GGML_TYPE_Q3_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_soa_repack_decode_t<GGML_TYPE_IQ4_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q4_K:    launch_soa_repack_decode_t<GGML_TYPE_Q4_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_Q2_K:    launch_soa_repack_decode_t<GGML_TYPE_Q2_K,    false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ2_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_soa_repack_decode_t<GGML_TYPE_IQ2_XS,  false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_soa_repack_decode_t<GGML_TYPE_IQ2_XXS, false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_soa_repack_decode_t<GGML_TYPE_IQ1_S,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_soa_repack_decode_t<GGML_TYPE_IQ1_M,   false>(mats, act_q, act_s, nullptr, 0.0f, type_dst, nu, ncols_dst, ncg, stream); break;
+            default: GGML_ABORT("unsupported type for soa_repack decode");
         }
     }
 }
 
-static void launch_gsq_repack_decode_batch(
+static void launch_soa_repack_decode_batch(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * const * src0s,
         ggml_tensor * const * dsts,
@@ -2917,8 +2917,8 @@ static void launch_gsq_repack_decode_batch(
         const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale,
         const int ncol, const int ncg, cudaStream_t stream) {
-    GGML_ASSERT(n_mats >= 1 && n_mats <= GSQ_RP_MAX_BATCH);
-    bool done[GSQ_RP_MAX_BATCH] = {};
+    GGML_ASSERT(n_mats >= 1 && n_mats <= SOA_RP_MAX_BATCH);
+    bool done[SOA_RP_MAX_BATCH] = {};
     for (int k = 0; k < n_mats; ++k) {
         if (done[k]) {
             continue;
@@ -2929,24 +2929,24 @@ static void launch_gsq_repack_decode_batch(
         const int d_str       = (int) (d->nb[1] / d->nb[0]);
         if (w->type == GGML_TYPE_Q8_0) {
             GGML_ASSERT(lb_k == nullptr && d->type == GGML_TYPE_F32);
-            launch_gsq_q8_0_p2_decode(ctx, w, act_q, act_s, (float *) dst_ptrs[k], ncol, d_str, ncg, stream);
+            launch_soa_q8_0_p2_decode(ctx, w, act_q, act_s, (float *) dst_ptrs[k], ncol, d_str, ncg, stream);
             done[k] = true;
             continue;
         }
-        gsq_rp_mats mats = {};
+        soa_rp_mats mats = {};
         const int nu     = (int) (w->ne[0] / QK_K);
         int acc_tiles    = 0;
         if (lb_k != nullptr) {
             mats.x[0]          = (const char *) w->data;
             mats.dst[0]        = dst_ptrs[k];
-            mats.tile_end[0]   = (int) (w->ne[1] / GSQ_RP_NROWS);
+            mats.tile_end[0]   = (int) (w->ne[1] / SOA_RP_NROWS);
             mats.stride_dst[0] = d_str;
             mats.n             = 1;
             done[k]            = true;
-            launch_gsq_repack_decode_mats(w->type, mats, act_q, act_s, lb_k, lora_scale, d->type, nu, ncol, ncg, stream);
+            launch_soa_repack_decode_mats(w->type, mats, act_q, act_s, lb_k, lora_scale, d->type, nu, ncol, ncg, stream);
             continue;
         }
-        for (int j = k; j < n_mats && mats.n < GSQ_RP_MAX_BATCH; ++j) {
+        for (int j = k; j < n_mats && mats.n < SOA_RP_MAX_BATCH; ++j) {
             if (done[j] || (j == 0 && lora_b != nullptr)) {
                 continue;
             }
@@ -2955,7 +2955,7 @@ static void launch_gsq_repack_decode_batch(
             if (wj->type != w->type || dj->type != d->type || wj->ne[0] != w->ne[0]) {
                 continue;
             }
-            acc_tiles += (int) (wj->ne[1] / GSQ_RP_NROWS);
+            acc_tiles += (int) (wj->ne[1] / SOA_RP_NROWS);
             mats.x[mats.n]          = (const char *) wj->data;
             mats.dst[mats.n]        = dst_ptrs[j];
             mats.tile_end[mats.n]   = acc_tiles;
@@ -2963,30 +2963,30 @@ static void launch_gsq_repack_decode_batch(
             mats.n++;
             done[j] = true;
         }
-        launch_gsq_repack_decode_mats(w->type, mats, act_q, act_s, nullptr, 0.0f, d->type, nu, ncol, ncg, stream);
+        launch_soa_repack_decode_mats(w->type, mats, act_q, act_s, nullptr, 0.0f, d->type, nu, ncol, ncg, stream);
     }
 }
 
 template <ggml_type type, bool has_lora>
-static void launch_gsq_repack_prefill_t(
+static void launch_soa_repack_prefill_t(
         const char * x, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale, float * dst,
         const int nu, const int nrows_x, const int ncol, const int64_t stride_col_dst,
         const int nsets, cudaStream_t stream) {
-    constexpr int smem = GSQ_RP_PF_QS_BYTES + GSQ_RP_PF_LS_BYTES + GSQ_RP_PF_D_BYTES + gsq_rp_lut_bytes(type);
+    constexpr int smem = SOA_RP_PF_QS_BYTES + SOA_RP_PF_LS_BYTES + SOA_RP_PF_D_BYTES + soa_rp_lut_bytes(type);
     static const bool configured = []() {
-        CUDA_SET_SHARED_MEMORY_LIMIT((gsq_repack_mul_mat_prefill<type, has_lora>), smem);
+        CUDA_SET_SHARED_MEMORY_LIMIT((soa_repack_mul_mat_prefill<type, has_lora>), smem);
         return true;
     }();
     GGML_UNUSED(configured);
-    const int mblks = (nrows_x + GSQ_RP_PF_M_OUT - 1) / GSQ_RP_PF_M_OUT;
+    const int mblks = (nrows_x + SOA_RP_PF_M_OUT - 1) / SOA_RP_PF_M_OUT;
     const dim3 grid(nsets, mblks, 1);
     const dim3 block(32, 4, 1);
-    gsq_repack_mul_mat_prefill<type, has_lora><<<grid, block, smem, stream>>>(
+    soa_repack_mul_mat_prefill<type, has_lora><<<grid, block, smem, stream>>>(
         x, act_q, act_s, lora_b, lora_scale, dst, nu, nrows_x, ncol, stride_col_dst, mblks, nsets);
 }
 
-static void launch_gsq_repack_prefill_p2(
+static void launch_soa_repack_prefill_p2(
         const ggml_tensor * src0, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s,
         const float * lora_b, const float lora_scale, float * dst_ptr,
         const int ncol, const int64_t stride_col_dst, const int nsets, cudaStream_t stream) {
@@ -2995,51 +2995,51 @@ static void launch_gsq_repack_prefill_p2(
     const char * x    = (const char *) src0->data;
     if (lora_b != nullptr) {
         switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ3_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_prefill_t<GGML_TYPE_IQ3_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q3_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_prefill_t<GGML_TYPE_IQ4_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q4_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q2_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ1_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ1_M,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            default: GGML_ABORT("unsupported type for gsq_repack prefill+lora");
+            case GGML_TYPE_IQ3_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ3_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_soa_repack_prefill_t<GGML_TYPE_IQ3_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q3_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q3_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_soa_repack_prefill_t<GGML_TYPE_IQ4_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q4_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q4_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q2_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q2_K,    true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ2_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_soa_repack_prefill_t<GGML_TYPE_IQ2_XS,  true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_soa_repack_prefill_t<GGML_TYPE_IQ2_XXS, true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ1_S,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_soa_repack_prefill_t<GGML_TYPE_IQ1_M,   true>(x, act_q, act_s, lora_b, lora_scale, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            default: GGML_ABORT("unsupported type for soa_repack prefill+lora");
         }
     } else {
         switch (src0->type) {
-            case GGML_TYPE_IQ3_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ3_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ3_XXS: launch_gsq_repack_prefill_t<GGML_TYPE_IQ3_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q3_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q3_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ4_XS:  launch_gsq_repack_prefill_t<GGML_TYPE_IQ4_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q4_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q4_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_Q2_K:    launch_gsq_repack_prefill_t<GGML_TYPE_Q2_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_XS:  launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ2_XXS: launch_gsq_repack_prefill_t<GGML_TYPE_IQ2_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ1_S:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ1_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            case GGML_TYPE_IQ1_M:   launch_gsq_repack_prefill_t<GGML_TYPE_IQ1_M,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
-            default: GGML_ABORT("unsupported type for gsq_repack prefill");
+            case GGML_TYPE_IQ3_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ3_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ3_XXS: launch_soa_repack_prefill_t<GGML_TYPE_IQ3_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q3_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q3_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ4_XS:  launch_soa_repack_prefill_t<GGML_TYPE_IQ4_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q4_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q4_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_Q2_K:    launch_soa_repack_prefill_t<GGML_TYPE_Q2_K,    false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ2_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_XS:  launch_soa_repack_prefill_t<GGML_TYPE_IQ2_XS,  false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ2_XXS: launch_soa_repack_prefill_t<GGML_TYPE_IQ2_XXS, false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ1_S:   launch_soa_repack_prefill_t<GGML_TYPE_IQ1_S,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            case GGML_TYPE_IQ1_M:   launch_soa_repack_prefill_t<GGML_TYPE_IQ1_M,   false>(x, act_q, act_s, nullptr, 0.0f, dst_ptr, nu, nrows_x, ncol, stride_col_dst, nsets, stream); break;
+            default: GGML_ABORT("unsupported type for soa_repack prefill");
         }
     }
 }
 
-int ggml_cuda_gsq_repack_p2_ncg_total(const int ncol) {
-    if (ncol <= GSQ_RP_MAX_NCG * GSQ_RP_NCOLS) {
-        return (ncol + GSQ_RP_NCOLS - 1) / GSQ_RP_NCOLS;
+int ggml_cuda_soa_repack_p2_ncg_total(const int ncol) {
+    if (ncol <= SOA_RP_MAX_NCG * SOA_RP_NCOLS) {
+        return (ncol + SOA_RP_NCOLS - 1) / SOA_RP_NCOLS;
     }
-    const int nsets = (ncol + GSQ_RP_PF_N_OUT - 1) / GSQ_RP_PF_N_OUT;
-    return nsets * (GSQ_RP_PF_N_OUT / 8);
+    const int nsets = (ncol + SOA_RP_PF_N_OUT - 1) / SOA_RP_PF_N_OUT;
+    return nsets * (SOA_RP_PF_N_OUT / 8);
 }
 
-bool ggml_cuda_gsq_repack_is_active(const ggml_tensor * src0, const int cc) {
-    return src0 != nullptr && gsq_repack_eligible(src0, cc);
+bool ggml_cuda_soa_repack_is_active(const ggml_tensor * src0, const int cc) {
+    return src0 != nullptr && soa_repack_eligible(src0, cc);
 }
 
-static bool gsq_q8_0_p2_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (!gsq_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+static bool soa_q8_0_p2_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    if (!soa_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return false;
     }
     if (src0->type != GGML_TYPE_Q8_0 || src0->view_src != nullptr || src0->ne[2] != 1 || src0->ne[3] != 1) {
@@ -3057,14 +3057,14 @@ static bool gsq_q8_0_p2_supported(const ggml_tensor * src0, const ggml_tensor * 
     if (src1->nb[0] != ggml_type_size(src1->type) || dst->nb[0] != sizeof(float)) {
         return false;
     }
-    if (src1->ne[1] < 1 || src1->ne[1] > GSQ_RP_MAX_NCG * GSQ_RP_NCOLS) {
+    if (src1->ne[1] < 1 || src1->ne[1] > SOA_RP_MAX_NCG * SOA_RP_NCOLS) {
         return false;
     }
     return ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
 }
 
-bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    if (!gsq_repack_eligible(src0, cc) || ggml_get_src_scale(dst, 0) != nullptr) {
+bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    if (!soa_repack_eligible(src0, cc) || ggml_get_src_scale(dst, 0) != nullptr) {
         return false;
     }
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
@@ -3080,19 +3080,19 @@ bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor
     return ggml_cuda_is_aligned(src1, 16) && ggml_cuda_is_aligned(dst, 16);
 }
 
-bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    return ggml_cuda_should_use_gsq_repack(src0, src1, dst, cc) || gsq_q8_0_p2_supported(src0, src1, dst, cc);
+bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    return ggml_cuda_should_use_soa_repack(src0, src1, dst, cc) || soa_q8_0_p2_supported(src0, src1, dst, cc);
 }
 
-void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, const int cc) {
-    if (!gsq_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, const int cc) {
+    if (!soa_repack_enabled() || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
         return;
     }
     const auto is_gatherable = [&](const ggml_tensor * t) {
         return t->op == GGML_OP_MUL_MAT && !ggml_is_empty(t) &&
             ggml_get_src_scale(t, 0) == nullptr && ggml_get_op_params_i32(t, 1) == GGML_HINT_NONE &&
             ggml_get_op_params_i32(t, 2) == 0 &&
-            ggml_cuda_gsq_repack_prequant_supported(t->src[0], t->src[1], t, cc);
+            ggml_cuda_soa_repack_prequant_supported(t->src[0], t->src[1], t, cc);
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * mm = cgraph->nodes[i];
@@ -3100,7 +3100,7 @@ void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, const int cc) {
             continue;
         }
         const ggml_tensor * x = mm->src[1];
-        for (int j = i + 1, n = 1; j < std::min(cgraph->n_nodes, i + 64) && n < GSQ_RP_MAX_BATCH; ++j) {
+        for (int j = i + 1, n = 1; j < std::min(cgraph->n_nodes, i + 64) && n < SOA_RP_MAX_BATCH; ++j) {
             const ggml_tensor * node = cgraph->nodes[j];
             if (node->view_src != nullptr && (node->view_src == x || node->view_src == x->view_src) &&
                     node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
@@ -3115,8 +3115,8 @@ void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, const int cc) {
     }
 }
 
-void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    if (!gsq_repack_enabled()) {
+void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    if (!soa_repack_enabled()) {
         return;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -3125,8 +3125,8 @@ void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
     }
     // Record any tensor read by GET_ROWS so tied embeddings are never repacked in-place.
     {
-        std::lock_guard<std::mutex> lk(gsq_repack_mutex());
-        auto & tied = gsq_repack_tied_table()[ctx.device];
+        std::lock_guard<std::mutex> lk(soa_repack_mutex());
+        auto & tied = soa_repack_tied_table()[ctx.device];
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor * node = cgraph->nodes[i];
             if (node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[0]->data) {
@@ -3139,14 +3139,14 @@ void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const g
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] &&
                 ggml_get_src_scale(node, 0) == nullptr &&
-                gsq_repack_eligible(node->src[0], cc) &&
+                soa_repack_eligible(node->src[0], cc) &&
                 (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_BF16)) {
-            gsq_repack_ensure(ctx, node->src[0], stream);
+            soa_repack_ensure(ctx, node->src[0], stream);
         }
     }
 }
 
-static void gsq_repack_run_multi(
+static void soa_repack_run_multi(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * const * src0s,
         ggml_tensor * const * dsts,
@@ -3157,16 +3157,16 @@ static void gsq_repack_run_multi(
         const float lora_scale) {
     cudaStream_t stream = ctx.stream();
     for (int k = 0; k < n_mats; ++k) {
-        gsq_repack_ensure(ctx, src0s[k], stream);
+        soa_repack_ensure(ctx, src0s[k], stream);
     }
 
     const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
     const size_t  nb10 = src1->nb[0], nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
     const int nu       = (int) (ne10 / QK_K);
     const int ncol     = (int) ne11;
-    const bool is_few  = (ncol <= GSQ_RP_MAX_NCG * GSQ_RP_NCOLS);
-    const int nsets    = is_few ? 1 : (ncol + GSQ_RP_PF_N_OUT - 1) / GSQ_RP_PF_N_OUT;
-    const int ncg_tot  = ggml_cuda_gsq_repack_p2_ncg_total(ncol);
+    const bool is_few  = (ncol <= SOA_RP_MAX_NCG * SOA_RP_NCOLS);
+    const int nsets    = is_few ? 1 : (ncol + SOA_RP_PF_N_OUT - 1) / SOA_RP_PF_N_OUT;
+    const int ncg_tot  = ggml_cuda_soa_repack_p2_ncg_total(ncol);
 
     ggml_cuda_pool_alloc<u4_act_p2_q> act_q(ctx.pool(), (size_t) nu * ncg_tot);
     ggml_cuda_pool_alloc<u4_act_p2_s> act_s(ctx.pool(), (size_t) nu * ncg_tot);
@@ -3195,11 +3195,11 @@ static void gsq_repack_run_multi(
                 s1_ptr, s1_stride, lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
 
             if (is_few) {
-                char * dst_ptrs[GSQ_RP_MAX_BATCH];
+                char * dst_ptrs[SOA_RP_MAX_BATCH];
                 for (int k = 0; k < n_mats; ++k) {
                     dst_ptrs[k] = (char *) dsts[k]->data + i13 * dsts[k]->nb[3] + i12 * dsts[k]->nb[2];
                 }
-                launch_gsq_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
+                launch_soa_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
                     act_q.get(), act_s.get(), lora_b, lora_scale, ncol, ncg_tot, stream);
             } else {
                 for (int k = 0; k < n_mats; ++k) {
@@ -3210,11 +3210,11 @@ static void gsq_repack_run_multi(
                     const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
 
                     if (d->type == GGML_TYPE_F32) {
-                        launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
+                        launch_soa_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
                             (float *) d_slice, ncol, d_str, nsets, stream);
                     } else {
                         ggml_cuda_pool_alloc<float> dst_f32(ctx.pool(), (size_t) w->ne[1] * ne11);
-                        launch_gsq_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
+                        launch_soa_repack_prefill_p2(w, act_q.get(), act_s.get(), lb_k, lora_scale,
                             dst_f32.get(), ncol, w->ne[1], nsets, stream);
                         const auto from_f32 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
                         GGML_ASSERT(d->type == GGML_TYPE_BF16);
@@ -3226,42 +3226,42 @@ static void gsq_repack_run_multi(
     }
 }
 
-void ggml_cuda_mul_mat_gsq_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    gsq_repack_run_multi(ctx, &src0, &dst, 1, src1, nullptr, nullptr, 0.0f);
+void ggml_cuda_mul_mat_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    soa_repack_run_multi(ctx, &src0, &dst, 1, src1, nullptr, nullptr, 0.0f);
 }
 
-void ggml_cuda_mul_mat_gsq_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
-    GGML_ASSERT(n >= 1 && n <= GSQ_RP_MAX_BATCH);
-    const ggml_tensor * src0s[GSQ_RP_MAX_BATCH];
+void ggml_cuda_mul_mat_soa_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
+    GGML_ASSERT(n >= 1 && n <= SOA_RP_MAX_BATCH);
+    const ggml_tensor * src0s[SOA_RP_MAX_BATCH];
     for (int k = 0; k < n; ++k) {
         src0s[k] = nodes[k]->src[0];
     }
-    gsq_repack_run_multi(ctx, src0s, nodes, n, nodes[0]->src[1], nullptr, nullptr, 0.0f);
+    soa_repack_run_multi(ctx, src0s, nodes, n, nodes[0]->src[1], nullptr, nullptr, 0.0f);
 }
 
-void ggml_cuda_mul_mat_gsq_repack_lora_r1(
+void ggml_cuda_mul_mat_soa_repack_lora_r1(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const float * lora_a, const float * lora_b, const float lora_scale) {
-    gsq_repack_run_multi(ctx, &src0, &dst, 1, src1, lora_a, lora_b, lora_scale);
+    soa_repack_run_multi(ctx, &src0, &dst, 1, src1, lora_a, lora_b, lora_scale);
 }
 
-void ggml_cuda_mul_mat_gsq_repack_prequant(
+void ggml_cuda_mul_mat_soa_repack_prequant(
         ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, const int n_mats,
         const u4_act_p2_q * act_q, const u4_act_p2_s * act_s, const int ncol,
         const float * lora_b, const float lora_scale) {
     cudaStream_t stream = ctx.stream();
-    const bool is_few   = (ncol <= GSQ_RP_MAX_NCG * GSQ_RP_NCOLS);
-    const int nsets     = is_few ? 1 : (ncol + GSQ_RP_PF_N_OUT - 1) / GSQ_RP_PF_N_OUT;
-    const int ncg_tot   = ggml_cuda_gsq_repack_p2_ncg_total(ncol);
+    const bool is_few   = (ncol <= SOA_RP_MAX_NCG * SOA_RP_NCOLS);
+    const int nsets     = is_few ? 1 : (ncol + SOA_RP_PF_N_OUT - 1) / SOA_RP_PF_N_OUT;
+    const int ncg_tot   = ggml_cuda_soa_repack_p2_ncg_total(ncol);
     for (int k = 0; k < n_mats; ++k) {
-        gsq_repack_ensure(ctx, src0s[k], stream);
+        soa_repack_ensure(ctx, src0s[k], stream);
     }
     if (is_few) {
-        char * dst_ptrs[GSQ_RP_MAX_BATCH];
+        char * dst_ptrs[SOA_RP_MAX_BATCH];
         for (int k = 0; k < n_mats; ++k) {
             dst_ptrs[k] = (char *) dsts[k]->data;
         }
-        launch_gsq_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
+        launch_soa_repack_decode_batch(ctx, src0s, dsts, dst_ptrs, n_mats,
             act_q, act_s, lora_b, lora_scale, ncol, ncg_tot, stream);
     } else {
         for (int k = 0; k < n_mats; ++k) {
@@ -3270,50 +3270,50 @@ void ggml_cuda_mul_mat_gsq_repack_prequant(
             const float * lb_k    = (k == 0) ? lora_b : nullptr;
             const int64_t d_str   = (int64_t) (d->nb[1] / d->nb[0]);
             GGML_ASSERT(d->type == GGML_TYPE_F32);
-            launch_gsq_repack_prefill_p2(w, act_q, act_s, lb_k, lora_scale,
+            launch_soa_repack_prefill_p2(w, act_q, act_s, lb_k, lora_scale,
                 (float *) d->data, ncol, d_str, nsets, stream);
         }
     }
 }
 
-void ggml_cuda_swiglu_gsq_repack(
+void ggml_cuda_swiglu_soa_repack(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * gate, const ggml_tensor * up,
         const ggml_tensor * src0, ggml_tensor * dst,
         const float * lora_a, const float * lora_b, const float lora_scale) {
     cudaStream_t stream = ctx.stream();
-    gsq_repack_ensure(ctx, src0, stream);
+    soa_repack_ensure(ctx, src0, stream);
 
     const int nu      = (int) (gate->ne[0] / QK_K);
     const int ncol    = (int) gate->ne[1];
-    const int ncg_tot = ggml_cuda_gsq_repack_p2_ncg_total(ncol);
+    const int ncg_tot = ggml_cuda_soa_repack_p2_ncg_total(ncol);
 
     ggml_cuda_pool_alloc<u4_act_p2_q> act_q(ctx.pool(), (size_t) nu * ncg_tot);
     ggml_cuda_pool_alloc<u4_act_p2_s> act_s(ctx.pool(), (size_t) nu * ncg_tot);
 
-    gsq_swiglu_quantize_p2<<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
+    soa_swiglu_quantize_p2<<<dim3(nu, ncg_tot), dim3(32, 8), 0, stream>>>(
         (const float *) gate->data, (const float *) up->data,
         (int64_t) (gate->nb[1] / sizeof(float)), (int64_t) (up->nb[1] / sizeof(float)),
         lora_a, act_q.get(), act_s.get(), nu, ncg_tot, ncol);
 
-    ggml_cuda_mul_mat_gsq_repack_prequant(ctx, &src0, &dst, 1, act_q.get(), act_s.get(), ncol, lora_b, lora_scale);
+    ggml_cuda_mul_mat_soa_repack_prequant(ctx, &src0, &dst, 1, act_q.get(), act_s.get(), ncol, lora_b, lora_scale);
 }
 
 #else // GGML_USE_MUSA
 
-int  ggml_cuda_gsq_repack_p2_ncg_total(int ncol) { GGML_UNUSED(ncol); return 0; }
-bool ggml_cuda_gsq_repack_is_active(const ggml_tensor * src0, int cc) { GGML_UNUSED_VARS(src0, cc); return false; }
-bool ggml_cuda_should_use_gsq_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
-bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
-void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) { GGML_UNUSED_VARS(ctx, cgraph); }
-void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, int cc) { GGML_UNUSED_VARS(cgraph, cc); }
-void ggml_cuda_gsq_repack_evict_range(int device, void * ptr, size_t size) { GGML_UNUSED_VARS(device, ptr, size); }
-void ggml_cuda_gsq_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) { GGML_UNUSED_VARS(ctx, src0); }
-void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const d2_row * rows, const float * coef, d2_max * maxima) { GGML_UNUSED_VARS(ctx, dst, units, rows, coef, maxima); GGML_ABORT("gsq_repack not supported on MUSA"); }
-void ggml_cuda_mul_mat_gsq_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) { GGML_UNUSED_VARS(ctx, src0, src1, dst); GGML_ABORT("gsq_repack not supported on MUSA"); }
-void ggml_cuda_mul_mat_gsq_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) { GGML_UNUSED_VARS(ctx, nodes, n); GGML_ABORT("gsq_repack not supported on MUSA"); }
-void ggml_cuda_mul_mat_gsq_repack_lora_r1(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const float * lora_a, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, src0, src1, dst, lora_a, lora_b, lora_scale); GGML_ABORT("gsq_repack not supported on MUSA"); }
-void ggml_cuda_mul_mat_gsq_repack_prequant(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, int n_mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s, int ncol, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, src0s, dsts, n_mats, act_q, act_s, ncol, lora_b, lora_scale); GGML_ABORT("gsq_repack not supported on MUSA"); }
-void ggml_cuda_swiglu_gsq_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * src0, ggml_tensor * dst, const float * lora_a, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, gate, up, src0, dst, lora_a, lora_b, lora_scale); GGML_ABORT("gsq_repack not supported on MUSA"); }
+int  ggml_cuda_soa_repack_p2_ncg_total(int ncol) { GGML_UNUSED(ncol); return 0; }
+bool ggml_cuda_soa_repack_is_active(const ggml_tensor * src0, int cc) { GGML_UNUSED_VARS(src0, cc); return false; }
+bool ggml_cuda_should_use_soa_repack(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
+bool ggml_cuda_soa_repack_prequant_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) { GGML_UNUSED_VARS(src0, src1, dst, cc); return false; }
+void ggml_cuda_soa_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) { GGML_UNUSED_VARS(ctx, cgraph); }
+void ggml_cuda_soa_repack_gather(ggml_cgraph * cgraph, int cc) { GGML_UNUSED_VARS(cgraph, cc); }
+void ggml_cuda_soa_repack_evict_range(int device, void * ptr, size_t size) { GGML_UNUSED_VARS(device, ptr, size); }
+void ggml_cuda_soa_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0) { GGML_UNUSED_VARS(ctx, src0); }
+void ggml_cuda_soa_repack_iq4_xs_mul_mat_part(ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units, const d2_row * rows, const float * coef, d2_max * maxima) { GGML_UNUSED_VARS(ctx, dst, units, rows, coef, maxima); GGML_ABORT("soa_repack not supported on MUSA"); }
+void ggml_cuda_mul_mat_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) { GGML_UNUSED_VARS(ctx, src0, src1, dst); GGML_ABORT("soa_repack not supported on MUSA"); }
+void ggml_cuda_mul_mat_soa_repack_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) { GGML_UNUSED_VARS(ctx, nodes, n); GGML_ABORT("soa_repack not supported on MUSA"); }
+void ggml_cuda_mul_mat_soa_repack_lora_r1(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const float * lora_a, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, src0, src1, dst, lora_a, lora_b, lora_scale); GGML_ABORT("soa_repack not supported on MUSA"); }
+void ggml_cuda_mul_mat_soa_repack_prequant(ggml_backend_cuda_context & ctx, const ggml_tensor * const * src0s, ggml_tensor * const * dsts, int n_mats, const u4_act_p2_q * act_q, const u4_act_p2_s * act_s, int ncol, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, src0s, dsts, n_mats, act_q, act_s, ncol, lora_b, lora_scale); GGML_ABORT("soa_repack not supported on MUSA"); }
+void ggml_cuda_swiglu_soa_repack(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * src0, ggml_tensor * dst, const float * lora_a, const float * lora_b, float lora_scale) { GGML_UNUSED_VARS(ctx, gate, up, src0, dst, lora_a, lora_b, lora_scale); GGML_ABORT("soa_repack not supported on MUSA"); }
 
 #endif // !defined(GGML_USE_MUSA)

@@ -1,11 +1,11 @@
 // A block holds the 4 query heads of one K/V head (one warp each, 16 tokens = one MMA tile) and a part of the cache.
 // Both matmuls then use the same 32 cells in shared memory, loaded one step ahead. A second kernel adds up the parts
-// and (when fused with the following gsq-repack wo matmul) quantizes directly into sm_89 p2 activations.
+// and (when fused with the following soa-repack wo matmul) quantizes directly into sm_89 p2 activations.
 
 #include "common-launch.cuh"
 #include "cp-async.cuh"
 #include "dflash2.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 #include "sm89-p2.cuh"
 
 #include <algorithm>
@@ -233,7 +233,7 @@ static __global__ void dflash2_attn_combine(const float4 * parts, const float2 *
     dst[(token*n_head + head)*DA_D + i] = o/s;
 }
 
-// Combine partial attention outputs AND quantize directly into sm_89 p2 activations for gsq-repack wo matmul.
+// Combine partial attention outputs AND quantize directly into sm_89 p2 activations for soa-repack wo matmul.
 static __global__ void __launch_bounds__(256) dflash2_attn_combine_p2(
         const float4 * __restrict__ parts, const float2 * __restrict__ meta, float * __restrict__ dst,
         const int n_parts, const int n_head,
@@ -333,13 +333,13 @@ void ggml_cuda_dflash2_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     dflash2_attn<<<dim3(n_parts, k->ne[2]), 128, 2*sizeof(da_tile), ctx.stream()>>>(args);
     if (mm) {
         const int nu        = (n_head * DA_D) / QK_K;
-        const int ncg_total = ggml_cuda_gsq_repack_p2_ncg_total(n_tokens);
+        const int ncg_total = ggml_cuda_soa_repack_p2_ncg_total(n_tokens);
         ggml_cuda_pool_alloc<u4_act_p2_q> aq(ctx.pool(), (size_t) nu * ncg_total);
         ggml_cuda_pool_alloc<u4_act_p2_s> as(ctx.pool(), (size_t) nu * ncg_total);
         dflash2_attn_combine_p2<<<dim3(nu, ncg_total), dim3(32, 8), 0, ctx.stream()>>>(
             parts.get(), meta.get(), (float *) dst->data, n_parts, n_head, aq.get(), as.get(), ncg_total, n_tokens);
         const ggml_tensor * w = mm->src[0];
-        ggml_cuda_mul_mat_gsq_repack_prequant(ctx, &w, &mm, 1, aq.get(), as.get(), n_tokens);
+        ggml_cuda_mul_mat_soa_repack_prequant(ctx, &w, &mm, 1, aq.get(), as.get(), n_tokens);
     } else {
         dflash2_attn_combine<<<dim3(n_head, n_tokens), DA_D, 0, ctx.stream()>>>(parts.get(), meta.get(), (float *) dst->data, n_parts, n_head);
     }

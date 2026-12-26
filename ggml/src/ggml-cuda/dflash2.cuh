@@ -38,7 +38,7 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 // Flash attention for the block of a DFlash2 drafter: at most 16 tokens, f16 cache with 4 query heads of 128 values per K/V head.
 bool ggml_cuda_dflash2_attn_supported(const ggml_tensor * dst);
-// mm: matmul with gsq-repack weights that follows; its activations are quantized directly into p2 format on the fly.
+// mm: matmul with soa-repack weights that follows; its activations are quantized directly into p2 format on the fly.
 void ggml_cuda_dflash2_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mm = nullptr);
 
 // Fusion of small operations between matmuls in DFlash2 draft layers, returns the number of nodes to skip.

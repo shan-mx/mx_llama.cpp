@@ -7,7 +7,7 @@
 #include "fwht.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
-#include "gsq-repack.cuh"
+#include "soa-repack.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
@@ -515,9 +515,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-    // Zero-VRAM in-place Lane-SOA repacked path for GSQ-RCO weights (handles all N >= 1 so repacked weights never fall back).
-    if (!scale_fold && ggml_cuda_should_use_gsq_repack(src0, src1, dst, cc)) {
-        ggml_cuda_mul_mat_gsq_repack(ctx, src0, src1, dst);
+    // Zero-VRAM in-place Lane-SOA repacked path for quantized weights (handles all N >= 1 so repacked weights never fall back).
+    if (!scale_fold && ggml_cuda_should_use_soa_repack(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_soa_repack(ctx, src0, src1, dst);
         return false;
     }
 
