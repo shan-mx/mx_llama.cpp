@@ -1,5 +1,6 @@
 #include "common-launch.cuh"
 #include "dflash2.cuh"
+#include "gsq-repack.cuh"
 #include "mmq-few.cuh"
 
 #include <algorithm>
@@ -258,10 +259,10 @@ struct dflash2_shortlist {
     }
 };
 
-// One-time startup mat-vec for IQ4_XS shortlist projection (1 warp per row).
+// One-time startup mat-vec for IQ4_XS shortlist projection (1 warp per row; supports both raw and Lane-SOA repacked IQ4_XS).
 static __global__ void dflash2_iq4_xs_mul_vec_kernel(
-        const block_iq4_xs * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
-        const int64_t nu, const int64_t n_rows) {
+        const char * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        const int64_t nu, const int64_t n_rows, const bool repacked) {
     const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= n_rows) {
         return;
@@ -269,14 +270,34 @@ static __global__ void dflash2_iq4_xs_mul_vec_kernel(
     const int lane = threadIdx.x;
     const int il   = lane / 8; // 0..3
     const int ib   = lane % 8; // 0..7
-    const block_iq4_xs * row_w = w + row * nu;
+    const int tile_row = (int) (row >> 4);
+    const int r        = (int) (row & 15);
+    const int g        = r & 7;
+    const int hi_half  = r >> 3;
 
     float sum = 0.0f;
     for (int64_t u = 0; u < nu; ++u) {
-        const block_iq4_xs * bx = row_w + u;
-        const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
-        const float d = __half2float(bx->d) * float(ls);
-        const uint8_t * q4 = bx->qs + 16*ib + 4*il;
+        float d;
+        uint8_t q4[4];
+        if (repacked) {
+            const char * tp = w + ((int64_t) tile_row * nu + u) * 2176;
+            const uint32_t q4w = ((const uint32_t *) (tp + hi_half * 1024 + (ib >> 2) * 512 + (g * 4 + il) * 16))[ib & 3];
+            q4[0] = (uint8_t) (q4w & 0xFFu);
+            q4[1] = (uint8_t) ((q4w >> 8) & 0xFFu);
+            q4[2] = (uint8_t) ((q4w >> 16) & 0xFFu);
+            q4[3] = (uint8_t) (q4w >> 24);
+            const uint32_t * meta = (const uint32_t *) (tp + 2048) + g * 4 + hi_half * 2;
+            const uint32_t sl = meta[0], hd = meta[1];
+            const int ls = (((sl >> (4 * ib)) & 0x0F) | (((hd >> (2 * ib)) & 0x03) << 4)) - 32;
+            const uint16_t dh = (uint16_t) (hd >> 16);
+            d = __half2float(*(const half *) &dh) * float(ls);
+        } else {
+            const block_iq4_xs * bx = (const block_iq4_xs *) w + row * nu + u;
+            const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
+            d = __half2float(bx->d) * float(ls);
+            const uint8_t * qp = bx->qs + 16*ib + 4*il;
+            q4[0] = qp[0]; q4[1] = qp[1]; q4[2] = qp[2]; q4[3] = qp[3];
+        }
         const float4 x0 = *(const float4 *) (x + u*256 + 32*ib + 4*il);
         const float4 x1 = *(const float4 *) (x + u*256 + 32*ib + 4*il + 16);
         float s =
@@ -295,16 +316,16 @@ static __global__ void dflash2_iq4_xs_mul_vec_kernel(
     }
 }
 
-static void dflash2_iq4_xs_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y) {
+static void dflash2_iq4_xs_mul_vec(cudaStream_t stream, const ggml_tensor * w, const float * x, float * y, const bool repacked) {
     const int64_t nu     = w->ne[0] / 256;
     const int64_t n_rows = w->ne[1];
     constexpr int warps  = 8;
     dflash2_iq4_xs_mul_vec_kernel<<<(n_rows + warps - 1) / warps, dim3(32, warps), 0, stream>>>(
-        (const block_iq4_xs *) w->data, x, y, nu, n_rows);
+        (const char *) w->data, x, y, nu, n_rows, repacked);
 }
 
 // Product of IQ4_XS LM-head with PCA mean and 6 directions; runs once on its own stream so it stays capture-safe.
-static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tensor * w, const std::vector<int> & rest, const ggml_dflash2_column * columns) {
+static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tensor * w, const std::vector<int> & rest, const ggml_dflash2_column * columns, const bool repacked) {
     GGML_ASSERT(w->type == GGML_TYPE_IQ4_XS);
     const int64_t n = w->ne[0], n_rows = w->ne[1];
     auto res = std::make_shared<dflash2_shortlist>();
@@ -326,7 +347,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
             norm += v*v;
         }
         CUDA_CHECK(cudaMemcpyAsync(x_dev, x.data(), n*sizeof(float), cudaMemcpyHostToDevice, stream));
-        dflash2_iq4_xs_mul_vec(stream, w, x_dev, y_dev);
+        dflash2_iq4_xs_mul_vec(stream, w, x_dev, y_dev, repacked);
         CUDA_CHECK(cudaMemcpyAsync(y.data(), y_dev, n_rows*sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -361,7 +382,7 @@ static std::shared_ptr<dflash2_shortlist> dflash2_make_shortlist(const ggml_tens
 }
 
 struct dflash2_rest_args {
-    const block_iq4_xs        * w;
+    const char                * w;
     const float               * h;
     const d2_row              * rows;
     const ggml_dflash2_column * columns;
@@ -370,6 +391,7 @@ struct dflash2_rest_args {
     int     nu;
     int     units[DFLASH2_REST];
     int64_t n_rows;
+    bool    repacked;
 };
 
 static __global__ void dflash2_project(const __grid_constant__ dflash2_rest_args a, float * coef) {
@@ -406,19 +428,39 @@ static __global__ void dflash2_project(const __grid_constant__ dflash2_rest_args
     }
 }
 
-// One warp per shortlisted row: exact IQ4_XS dot product over the 14 omitted units.
+// One warp per shortlisted row: exact IQ4_XS dot product over the 14 omitted units (supports raw and Lane-SOA repacked).
 static __device__ __forceinline__ float dflash2_rest(const dflash2_rest_args & a, const int row, const float4 * x) {
     const int lane = threadIdx.x % 32;
     const int il   = lane / 8; // 0..3
     const int ib   = lane % 8; // 0..7
-    const block_iq4_xs * row_w = a.w + (int64_t) row * a.nu;
+    const int tile_row = row >> 4;
+    const int r        = row & 15;
+    const int g        = r & 7;
+    const int hi_half  = r >> 3;
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < DFLASH2_REST; ++i) {
-        const block_iq4_xs * bx = row_w + a.units[i];
-        const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
-        const float d = __half2float(bx->d) * float(ls);
-        const uint8_t * q4 = bx->qs + 16*ib + 4*il;
+        float d;
+        uint8_t q4[4];
+        if (a.repacked) {
+            const char * tp = a.w + ((int64_t) tile_row * a.nu + a.units[i]) * 2176;
+            const uint32_t q4w = ((const uint32_t *) (tp + hi_half * 1024 + (ib >> 2) * 512 + (g * 4 + il) * 16))[ib & 3];
+            q4[0] = (uint8_t) (q4w & 0xFFu);
+            q4[1] = (uint8_t) ((q4w >> 8) & 0xFFu);
+            q4[2] = (uint8_t) ((q4w >> 16) & 0xFFu);
+            q4[3] = (uint8_t) (q4w >> 24);
+            const uint32_t * meta = (const uint32_t *) (tp + 2048) + g * 4 + hi_half * 2;
+            const uint32_t sl = meta[0], hd = meta[1];
+            const int ls = (((sl >> (4 * ib)) & 0x0F) | (((hd >> (2 * ib)) & 0x03) << 4)) - 32;
+            const uint16_t dh = (uint16_t) (hd >> 16);
+            d = __half2float(*(const half *) &dh) * float(ls);
+        } else {
+            const block_iq4_xs * bx = (const block_iq4_xs *) a.w + (int64_t) row * a.nu + a.units[i];
+            const int ls = (((bx->scales_l[ib/2] >> (4*(ib%2))) & 0x0F) | (((bx->scales_h >> (2*ib)) & 0x03) << 4)) - 32;
+            d = __half2float(bx->d) * float(ls);
+            const uint8_t * qp = bx->qs + 16*ib + 4*il;
+            q4[0] = qp[0]; q4[1] = qp[1]; q4[2] = qp[2]; q4[3] = qp[3];
+        }
         const float4 x0 = x[i*64 + 8*ib + il];
         const float4 x1 = x[i*64 + 8*ib + il + 4];
         float s =
@@ -595,21 +637,30 @@ void ggml_cuda_op_dflash2_lattice(ggml_backend_cuda_context & ctx, ggml_tensor *
                 rest.push_back(u);
             }
         }
+        const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+        const bool repacked = ggml_cuda_gsq_repack_is_active(w, cc);
+        if (repacked) {
+            ggml_cuda_gsq_repack_ensure_tensor(ctx, w);
+        }
         GGML_ASSERT(rest.size() == DFLASH2_REST && n_groups <= DFLASH2_MAX_GROUPS);
         if (!ctx.dflash2_rows || ctx.dflash2_rows->w != w->data) {
             const ggml_dflash2_column * columns;
             memcpy(&columns, dst->op_params + 4, sizeof(columns));
-            ctx.dflash2_rows = dflash2_make_shortlist(w, rest, columns);
+            ctx.dflash2_rows = dflash2_make_shortlist(w, rest, columns, repacked);
         }
         ggml_cuda_pool_alloc<float> coef(ctx.pool(), n_tokens*8);
 
         const dflash2_shortlist & sl = *ctx.dflash2_rows;
-        dflash2_rest_args args = { (const block_iq4_xs *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1] };
+        dflash2_rest_args args = { (const char *) w->data, (const float *) dst->src[6]->data, sl.rows, sl.columns, coef.get(), {}, (int) w->ne[0]/256, {}, w->ne[1], repacked };
         std::copy(sl.scale, sl.scale + 6, args.scale);
         std::copy(rest.begin(), rest.end(), args.units);
 
         dflash2_project<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(args, coef.get());
-        ggml_cuda_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        if (repacked) {
+            ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        } else {
+            ggml_cuda_iq4_xs_mul_mat_part(ctx, dst->src[0], units, sl.rows, coef.get(), maxima.get());
+        }
         dflash2_threshold<<<n_tokens, DFLASH2_THREADS, 0, ctx.stream()>>>(maxima.get(), threshold.get(), n_groups, block);
         dflash2_complete<<<dim3(DFLASH2_SPREAD, n_tokens), DFLASH2_THREADS, 0, ctx.stream()>>>(
                 (const float *) logits->data, maxima.get(), threshold.get(), args, best.get(), n_vocab, n_groups);

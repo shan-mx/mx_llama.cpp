@@ -4,6 +4,8 @@
 
 struct u4_act_p2_q;
 struct u4_act_p2_s;
+struct d2_row;
+struct d2_max;
 
 // Zero-VRAM-overhead in-place Lane-SOA repacking + zero-SMEM ld.global.cs kernels for 9 GSQ-RCO types:
 //   IQ3_S, IQ3_XXS, Q3_K, IQ4_XS, Q4_K, Q2_K, IQ2_S, IQ2_XS, IQ2_XXS (98.0% of Muse 30B GSQ-RCO IQ3_S),
@@ -17,6 +19,12 @@ bool ggml_cuda_gsq_repack_prequant_supported(const ggml_tensor * src0, const ggm
 void ggml_cuda_gsq_repack_prepare_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 void ggml_cuda_gsq_repack_gather(ggml_cgraph * cgraph, int cc);
 void ggml_cuda_gsq_repack_evict_range(int device, void * ptr, size_t size);
+void ggml_cuda_gsq_repack_ensure_tensor(ggml_backend_cuda_context & ctx, const ggml_tensor * src0);
+
+// Partial LM-head matmul over Lane-SOA repacked IQ4_XS weights (DFlash-2 shortlist, zero SMEM ring).
+void ggml_cuda_gsq_repack_iq4_xs_mul_mat_part(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, uint32_t units,
+        const d2_row * rows, const float * coef, d2_max * maxima);
 
 int  ggml_cuda_gsq_repack_p2_ncg_total(int ncol);
 
