@@ -16,7 +16,7 @@ This fork introduces **in-place SoA weight repacking (`soa-repack`, zero additio
   - Fuses Attention norm (`smallops_norm_add_norm_p2`), Attention combine (`smallops_attn_combine_p2`), and SwiGLU (`soa_swiglu_quantize_p2`) directly into quantized `m16n8k32` activations, eliminating intermediate FP32 round-trips (with optional fused Rank-1 FP32 LoRA epilogue support).
   - Chunked in-place repacking of `output.weight`, repacked partial LM-Head shortlist kernel (`soa_repack_part_kernel`) for both `IQ4_XS` and `Q4_K` output heads, GPU Top-K logit extraction (`smallops-topk.cu`), and 2D DFlash-2 lattice D2H transfer.
 - **Long-Context & Speculative Serving**
-  - DFlash-2 tree speculation (`spec-tree.cpp`) with calibrated probability pruning (`SPEC_TREE_FIT`), suffix matching (`SPEC_TREE_SFX`), parallel draft trees (`--spec-draft-n-parallel 2`), and load-time `BF16 → Q8_0` compression of DFlash-2 `conv_proj`.
+  - DFlash-2 tree speculation (`spec-tree.cpp`) with calibrated probability pruning (`SPEC_TREE_FIT`), suffix matching (`SPEC_TREE_SFX`), hardware step-cost self-calibration & context-aware bucket sizing (`SPEC_TREE_GROW=auto`), parallel draft trees (`--spec-draft-n-parallel 2`), and load-time `BF16 → Q8_0` compression of DFlash-2 `conv_proj`.
   - Mask-free `q8_0` FlashAttention (`smallops-fattn.cuh`) with empty-block skip, dynamic SM-aware head splitting, stepped KV padding for CUDA Graph reuse (`GLIMMER_KV_PAD`), SWA-aware shared system-prompt caching (`GLIMMER_CHAT_CACHE`), and Direct I/O loading (`--load-mode dio`).
 
 ## Benchmarks
@@ -71,7 +71,7 @@ Download the archive matching your GPU (`sm86` for RTX 30 series, `sm89` for RTX
 
 ```bash
 LD_LIBRARY_PATH=. \
-SPEC_TREE_N=32 SPEC_TREE_GROW=0.01,0.03,0.06 \
+SPEC_TREE_N=32 SPEC_TREE_GROW=auto \
 GLIMMER_MASK_FREE=1 GLIMMER_KV_PAD=1 \
 SOA_REPACK_LMHEAD=1 GLIMMER_CHAT_CACHE=1 \
 ./llama-server \
@@ -94,7 +94,7 @@ SOA_REPACK_LMHEAD=1 GLIMMER_CHAT_CACHE=1 \
 | Variable | Recommended | Description |
 |---|---|---|
 | `SPEC_TREE_N` | `32` | Maximum draft tree verification batch size (up to 64; `0` = linear drafting). |
-| `SPEC_TREE_GROW` | `0.01,0.03,0.06` | Probability thresholds to expand the draft tree at 8 / 16 / 24 nodes in 8-column MMA increments. |
+| `SPEC_TREE_GROW` | `auto` | `auto` self-calibrates 8 / 16 / 24 / 32-row step latency at startup and scales with context length (lossless); also accepts manual thresholds `a,b,c` (e.g. `0.01,0.03,0.06`) or `0,0,0` (fixed `SPEC_TREE_N`). |
 | `GLIMMER_MASK_FREE` | `1` | Enable mask-free `q8_0` FlashAttention with empty-block skipping. |
 | `GLIMMER_KV_PAD` | `1` | Stepped KV cache length padding (up to 4096-token steps) to prevent CUDA Graph reallocations. |
 | `SOA_REPACK_LMHEAD` | `1` | Enable chunked in-place SoA repacking for `output.weight` and repacked partial LM-Head shortlist (`IQ4_XS` / `Q4_K`). |
