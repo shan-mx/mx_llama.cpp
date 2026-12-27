@@ -214,6 +214,8 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    virtual void observe_tree_step(llama_seq_id /*seq_id*/, int32_t /*n_nodes*/, int32_t /*ctx_tokens*/, double /*step_ms*/) {}
+
     // true if the draft KV of seq_id holds the prompt positions needed before drafting
     virtual bool prompt_ready(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) const { return true; }
 
@@ -1813,6 +1815,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     std::vector<common_draft_tree_builder> tree_builders; // one per sequence
     common_draft_tree_builder::options     tree_opt = common_draft_tree_builder::options::from_env();
+    common_draft_tree_step_costs           tree_costs;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -2006,10 +2009,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 return res;
-            });
+            },
+            opt.auto_grow ? &tree_costs : nullptr,
+            dp.ctx_tokens);
 
         for (size_t i = 1; i < dp.result_tree->nodes.size(); ++i) {
             dp.result->push_back(dp.result_tree->nodes[i].id);
+        }
+    }
+
+    void observe_tree_step(llama_seq_id /*seq_id*/, int32_t n_nodes, int32_t ctx_tokens, double step_ms) override {
+        if (tree_opt.auto_grow) {
+            tree_costs.observe(n_nodes, ctx_tokens, step_ms);
         }
     }
 };
@@ -3977,6 +3988,17 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
         }
+    }
+}
+
+void common_speculative_observe_tree_step(common_speculative * spec, llama_seq_id seq_id,
+                                          int32_t n_nodes, int32_t ctx_tokens, double step_ms) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->dparams.size()) {
+        return;
+    }
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    if (impl != nullptr) {
+        impl->observe_tree_step(seq_id, n_nodes, ctx_tokens, step_ms);
     }
 }
 

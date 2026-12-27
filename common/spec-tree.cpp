@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <queue>
 
 // small tanh networks fitted on recorded lattices and target distributions, see load_model() for the order
@@ -74,14 +75,173 @@ int32_t common_draft_tree_n() {
     return n > 1 ? n : 0;
 }
 
+// ============================================================================
+// common_draft_tree_step_costs (SPEC_TREE_GROW=auto)
+// ============================================================================
+
+namespace {
+
+constexpr double k_seed_ratio[common_draft_tree_step_costs::kNumBuckets] = { 0.94, 1.00, 1.04, 1.13 };
+
+} // namespace
+
+common_draft_tree_step_costs::common_draft_tree_step_costs()
+    : log_enabled_(env_int("SPEC_TREE_GROW_LOG", 0) != 0) {}
+
+int32_t common_draft_tree_step_costs::bucket_of(int32_t n_nodes) noexcept {
+    if (n_nodes <= 8)  return 0;
+    if (n_nodes <= 16) return 1;
+    if (n_nodes <= 24) return 2;
+    return 3;
+}
+
+int32_t common_draft_tree_step_costs::calibration_target(int32_t max_nodes, int32_t ctx_tokens) const noexcept {
+    const int32_t max_b = bucket_of(max_nodes);
+    if (seen_calls_ < kWarmupSteps) {
+        return std::min(16, max_nodes);
+    }
+    if (ctx_tokens < 4096) {
+        // One-shot startup calibration from largest to smallest (32 -> 24 -> 16 -> 8); zero periodic exploration tax.
+        for (int32_t b = max_b; b >= 0; --b) {
+            if (stats_[b].samples < kCalibSamples) {
+                return std::min(nodes_of(b), max_nodes);
+            }
+        }
+    }
+    return 0;
+}
+
+bool common_draft_tree_step_costs::calibrated(int32_t max_nodes) const noexcept {
+    const int32_t max_b = bucket_of(max_nodes);
+    for (int32_t b = 0; b <= max_b; ++b) {
+        if (stats_[b].samples < kCalibSamples) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double common_draft_tree_step_costs::raw_base_ms(int32_t bucket) const noexcept {
+    const auto & st = stats_[bucket];
+    if (st.weight > 0.0) {
+        return st.sum_ms / st.weight;
+    }
+    for (int32_t ref = 0; ref < kNumBuckets; ++ref) {
+        if (stats_[ref].weight > 0.0) {
+            return (stats_[ref].sum_ms / stats_[ref].weight) * (k_seed_ratio[bucket] / k_seed_ratio[ref]);
+        }
+    }
+    return 16.5 * k_seed_ratio[bucket];
+}
+
+double common_draft_tree_step_costs::base_ms(int32_t bucket) const noexcept {
+    // Weighted Pool-Adjacent-Violators (PAVA) isotonic projection enforces physical monotonicity across buckets.
+    int32_t blk_start[kNumBuckets], blk_end[kNumBuckets];
+    double  blk_val[kNumBuckets],   blk_w[kNumBuckets];
+    int32_t nb = 0;
+    for (int32_t b = 0; b < kNumBuckets; ++b) {
+        blk_start[nb] = b;
+        blk_end[nb]   = b;
+        blk_val[nb]   = raw_base_ms(b);
+        blk_w[nb]     = std::max(1.0, stats_[b].weight);
+        ++nb;
+        while (nb >= 2 && blk_val[nb - 2] > blk_val[nb - 1]) {
+            const double nw = blk_w[nb - 2] + blk_w[nb - 1];
+            blk_val[nb - 2] = (blk_val[nb - 2] * blk_w[nb - 2] + blk_val[nb - 1] * blk_w[nb - 1]) / nw;
+            blk_w[nb - 2]   = nw;
+            blk_end[nb - 2] = blk_end[nb - 1];
+            --nb;
+        }
+    }
+    for (int32_t i = 0; i < nb; ++i) {
+        if (bucket >= blk_start[i] && bucket <= blk_end[i]) {
+            return blk_val[i];
+        }
+    }
+    return raw_base_ms(bucket);
+}
+
+double common_draft_tree_step_costs::predict_ms(int32_t n_nodes, int32_t ctx_tokens) const noexcept {
+    const int32_t b = bucket_of(n_nodes);
+    const double base = base_ms(b);
+    const double ref_ctx = stats_[b].weight > 0.0 ? stats_[b].ref_ctx : 0.0;
+    const double delta_ctx = std::max(0.0, double(ctx_tokens) / 1000.0 - ref_ctx);
+    return base + per_pass_ms_ * passes_of(n_nodes) * delta_ctx;
+}
+
+void common_draft_tree_step_costs::observe(int32_t n_nodes, int32_t ctx_tokens, double step_ms) {
+    if (!std::isfinite(step_ms) || step_ms <= 0.0 || step_ms > 5000.0) {
+        return;
+    }
+    const int32_t b = bucket_of(n_nodes);
+    ++total_steps_;
+    bucket_picks_[b]++;
+
+    auto & st = stats_[b];
+    ++seen_calls_;
+    if (seen_calls_ <= kWarmupSteps || !st.warmed) {
+        if (seen_calls_ > kWarmupSteps) {
+            st.warmed = true;
+        }
+        return;
+    }
+
+    const double ctx_1k = std::max(0.0, double(ctx_tokens) / 1000.0);
+    if (ctx_tokens < 4096) {
+        if (st.samples < kCalibSamples) {
+            st.init_buf[st.samples++] = step_ms;
+            if (st.samples == kCalibSamples) {
+                double tmp[kCalibSamples];
+                std::copy(st.init_buf, st.init_buf + kCalibSamples, tmp);
+                std::sort(tmp, tmp + kCalibSamples);
+                const double med = tmp[kCalibSamples / 2];
+                st.sum_ms  = med * 3.0;
+                st.weight  = 3.0;
+                st.ref_ctx = ctx_1k;
+            }
+        } else {
+            const double cur  = st.sum_ms / st.weight;
+            const double wall = std::min(step_ms, kMostOverPrice * cur);
+            const double prev_w = st.weight;
+            st.sum_ms  = kBaseDecay * st.sum_ms + wall;
+            st.weight  = kBaseDecay * st.weight + 1.0;
+            st.ref_ctx = (kBaseDecay * prev_w * st.ref_ctx + ctx_1k) / st.weight;
+            st.samples++;
+        }
+    } else if (st.weight > 0.0) {
+        const double delta_ctx = std::max(0.0, ctx_1k - st.ref_ctx);
+        if (delta_ctx >= 4.0) {
+            const double passes = passes_of(n_nodes) * delta_ctx;
+            const double base = st.sum_ms / st.weight;
+            const double predicted = base + per_pass_ms_ * passes;
+            const double wall = std::min(step_ms, kMostOverPrice * predicted);
+
+            passes_times_excess_ = kContextDecay * passes_times_excess_ + passes * (wall - base);
+            passes_squared_      = kContextDecay * passes_squared_ + passes * passes;
+            per_pass_ms_ = passes_squared_ > 0.0 ? std::max(passes_times_excess_ / passes_squared_, 0.0) : 0.0;
+        }
+    }
+
+    if (log_enabled_ && (total_steps_ % 64 == 0)) {
+        fprintf(stderr,
+            "[spec-tree-auto] steps=%llu buckets=[%llu,%llu,%llu,%llu] cost_ms=[%.2f,%.2f,%.2f,%.2f] ctx_ms/1k=%.4f\n",
+            (unsigned long long) total_steps_,
+            (unsigned long long) bucket_picks_[0], (unsigned long long) bucket_picks_[1],
+            (unsigned long long) bucket_picks_[2], (unsigned long long) bucket_picks_[3],
+            base_ms(0), base_ms(1), base_ms(2), base_ms(3), per_pass_ms_);
+    }
+}
+
 common_draft_tree_builder::options common_draft_tree_builder::options::from_env() {
     options res;
     res.n_nodes = common_draft_tree_n();
     res.fitted  = env_int("SPEC_TREE_FIT", 1) != 0;
     res.suffix  = env_int("SPEC_TREE_SFX", 1) != 0;
     if (const char * e = getenv("SPEC_TREE_GROW")) {
-        if (sscanf(e, "%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2]) != 3) {
-            fprintf(stderr, "%s: SPEC_TREE_GROW needs three numbers\n", __func__);
+        if (strcmp(e, "auto") == 0) {
+            res.auto_grow = true;
+        } else if (sscanf(e, "%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2]) != 3) {
+            fprintf(stderr, "%s: SPEC_TREE_GROW needs 'auto' or three numbers\n", __func__);
             exit(1);
         }
     }
@@ -352,8 +512,17 @@ float common_draft_tree_builder::p_residual(const options & opt, const row & r, 
     return sigmoid(y);
 }
 
-common_draft_tree common_draft_tree_builder::build(const lattice & lat, const options & opt, const draw_fn & draw) const {
+common_draft_tree common_draft_tree_builder::build(const lattice & lat, const options & opt, const draw_fn & draw,
+                                                   const common_draft_tree_step_costs * costs, int32_t ctx_tokens) const {
+    const bool use_auto_grow = opt.auto_grow && costs != nullptr;
     int32_t N = opt.n_nodes;
+    int32_t calib_n = 0;
+    if (use_auto_grow) {
+        calib_n = costs->calibration_target(opt.n_nodes, ctx_tokens);
+        if (calib_n > 0) {
+            N = std::min(opt.n_nodes, calib_n);
+        }
+    }
 
     float grow[3] = { opt.grow[0], opt.grow[1], opt.grow[2] };
 
@@ -374,8 +543,7 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
     std::priority_queue<entry> queue;
     std::vector<float> reach;
 
-    const auto push_next = [&](int32_t v) {
-        const row & r = rows[v];
+    const auto push_next_into = [&](int32_t v, const row & r, float r_val, std::priority_queue<entry> & q_out) {
         if (r.n == 0) {
             return;
         }
@@ -386,7 +554,7 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
                     acc += r.q[k]*p_accept(opt, r, k);
                 }
             }
-            queue.push({ reach[v]*acc, v, -1 });
+            q_out.push({ r_val*acc, v, -1 });
             return;
         }
         int best = -1;
@@ -396,8 +564,12 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
             }
         }
         if (best >= 0 && r.p[best] > 0.0f) {
-            queue.push({ reach[v]*(r.drawn >= 0 ? p_residual(opt, r, r.drawn, best, r.acc) : r.p[best]), v, best });
+            q_out.push({ r_val*(r.drawn >= 0 ? p_residual(opt, r, r.drawn, best, r.acc) : r.p[best]), v, best });
         }
+    };
+
+    const auto push_next = [&](int32_t v) {
+        push_next_into(v, rows[v], reach[v], queue);
     };
 
     const auto add = [&](llama_token id, int32_t parent, int32_t pred, float value) {
@@ -419,14 +591,87 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
         }
     };
 
+    // Lossless non-peeking lookahead for sampled mode (opt.draw == true) under SPEC_TREE_GROW=auto:
+    // decides at bucket boundary n in {8, 16, 24} before drawing node n whether any larger bucket beats E/T_pred.
+    const auto should_grow_sampled = [&](int32_t cur_n) -> bool {
+        double e_cur = 0.0;
+        for (int32_t i = 0; i < cur_n; ++i) {
+            e_cur += reach[i];
+        }
+        const double rate_cur = e_cur / std::max(costs->predict_ms(cur_n, ctx_tokens), 0.1);
+
+        auto s_queue = queue;
+        auto s_rows  = rows;
+        auto s_reach = reach;
+        std::vector<int32_t> s_depth(nodes.size());
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            s_depth[i] = nodes[i].depth;
+        }
+        s_rows.reserve(N);
+        s_reach.reserve(N);
+        s_depth.reserve(N);
+        double e_acc = e_cur;
+        int32_t s_size = cur_n;
+
+        while (s_size < N && !s_queue.empty()) {
+            const entry e = s_queue.top();
+            s_queue.pop();
+
+            row & r = s_rows[e.node];
+            float val = e.value;
+            int k = e.cand;
+            if (k < 0) {
+                k = 0;
+                for (int i = 1; i < r.n; ++i) {
+                    if (r.p[i] > r.p[k]) {
+                        k = i;
+                    }
+                }
+                r.drawn = k;
+                r.acc   = p_accept(opt, r, k);
+                val     = s_reach[e.node] * r.acc;
+            }
+            r.used[k] = true;
+            e_acc += val;
+
+            const int32_t child_depth = s_depth[e.node] + 1;
+            const int32_t child_v = s_size++;
+            s_depth.push_back(child_depth);
+            s_reach.push_back(val);
+            s_rows.emplace_back();
+            if (child_depth < opt.depth_max) {
+                row & cr = s_rows[child_v];
+                const int32_t pred = (s_depth[e.node] < lat.n_rows && k < lat.top_k) ? k : -1;
+                fill_row(lat, opt, child_depth, pred, {}, cr);
+                cr.draw = opt.draw && cr.n > 1 && std::count_if(cr.q, cr.q + cr.n, [](float q) { return q > 0.0f; }) > 1;
+                push_next_into(child_v, cr, val, s_queue);
+            }
+            push_next_into(e.node, s_rows[e.node], s_reach[e.node], s_queue);
+
+            if (s_size % 8 == 0 || s_size == N) {
+                if (e_acc / std::max(costs->predict_ms(s_size, ctx_tokens), 0.1) > rate_cur) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     add(hist.back(), -1, 0, 1.0f);
 
     while ((int32_t) nodes.size() < N && !queue.empty()) {
         const entry e = queue.top();
         const size_t n = nodes.size();
-        if (n % 8 == 0 && n <= 24 && e.value <= grow[n/8 - 1]) {
-            N = (int32_t) n;
-            break;
+        if (n % 8 == 0 && n <= 24) {
+            if (use_auto_grow && calib_n == 0) {
+                if (opt.draw && !should_grow_sampled((int32_t) n)) {
+                    N = (int32_t) n;
+                    break;
+                }
+            } else if (!use_auto_grow && e.value <= grow[n/8 - 1]) {
+                N = (int32_t) n;
+                break;
+            }
         }
         queue.pop();
 
@@ -453,8 +698,31 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
         push_next(e.node);
     }
 
+    // Global optimal bucket selection for greedy mode under SPEC_TREE_GROW=auto
+    if (use_auto_grow && calib_n == 0 && !opt.draw && nodes.size() > 8) {
+        const int32_t max_avail = std::min(N, ((int32_t) nodes.size() + 7) / 8 * 8);
+        int32_t best_n = 8;
+        double best_rate = -1.0;
+        double cum_e = 0.0;
+        for (int32_t cand_n = 8; cand_n <= max_avail; cand_n += 8) {
+            const int32_t end_i = std::min<int32_t>(cand_n, (int32_t) nodes.size());
+            for (int32_t i = cand_n - 8; i < end_i; ++i) {
+                cum_e += reach[i];
+            }
+            const double rate = cum_e / std::max(costs->predict_ms(cand_n, ctx_tokens), 0.1);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_n    = cand_n;
+            }
+        }
+        N = best_n;
+        if ((int32_t) nodes.size() > N) {
+            nodes.resize(N);
+        }
+    }
+
     // the batch keeps its size: unlikely children of the root fill up a tree that ran out of candidates
-    if (opt.grow[2] > 0.0f) {
+    if (opt.grow[2] > 0.0f || (use_auto_grow && calib_n == 0)) {
         N = std::min(N, ((int32_t) nodes.size() + 7)/8*8);
     }
     while ((int32_t) nodes.size() < N) {

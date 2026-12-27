@@ -90,6 +90,8 @@ struct common_speculative_draft_params {
     common_draft_tree * result_tree = nullptr;
     // mean entropy of the target distribution over the last tokens, a feature of the tree policy
     float entropy = 0.3f;
+    // current context length of the sequence in tokens (used by SPEC_TREE_GROW=auto)
+    int32_t ctx_tokens = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -111,6 +113,10 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// feeds verified tree step wall latency back to SPEC_TREE_GROW=auto step-cost calibration
+void common_speculative_observe_tree_step(common_speculative * spec, llama_seq_id seq_id,
+                                          int32_t n_nodes, int32_t ctx_tokens, double step_ms);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

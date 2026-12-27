@@ -407,6 +407,7 @@ struct server_slot {
     // set if the draft is a tree, spec_draft then holds the tokens of its nodes after the root
     common_draft_tree  spec_tree;
     std::vector<float> spec_entropy; // of the target distribution of every generated token
+    int64_t            t_spec_step_start_us = 0;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     bool spec_draft_this_round = false;
@@ -4445,7 +4446,8 @@ private:
             // which is kv_unified, or a single sequence (llama-kv-cache.cpp:86,619); a single active
             // slot in this batch is what makes the tree ubatch single-sequence
             const int32_t n_tree = common_draft_tree_n();
-            const bool use_tree = n_tree > 0 && generating.size() == 1 && n_processing == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+            const bool use_tree = n_tree > 0 && n_tree <= (int32_t) llama_n_ubatch(ctx_tgt) &&
+                generating.size() == 1 && n_processing == 1 && slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                 common_speculative_get_synth_probs(spec.get()).empty() &&
                 (params_base.kv_unified || params_base.n_parallel == 1);
@@ -4465,6 +4467,7 @@ private:
                 /* .seed     = */ slot.task->params.sampling.seed,
                 /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
                 /* .entropy  = */ n_ent ? std::accumulate(ent.end() - n_ent, ent.end(), 0.0f)/n_ent : 0.3f,
+                /* .ctx_tokens = */ (int32_t) slot.prompt.n_tokens(),
             };
 
             slot.spec_draft_this_round = true;
@@ -4473,12 +4476,16 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_step_start_us = ggml_time_us();
             const auto draft = [&]() {
                 ggml_lprof_scope lp("srv", "1a_draft(incl wait)");
                 common_speculative_draft(spec.get());
             };
             // Draft directly without yielding the short call to the queue thread
             draft();
+            iterate(drafting, [&](server_slot & slot) {
+                slot.t_spec_step_start_us = t_step_start_us;
+            });
             ggml_lprof_since("1_drafted");
         }
 
@@ -5780,6 +5787,12 @@ private:
 
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                }
+
+                if (!spec_tree.empty() && slot.t_spec_step_start_us > 0) {
+                    const double step_ms = (ggml_time_us() - slot.t_spec_step_start_us) / 1000.0;
+                    common_speculative_observe_tree_step(spec.get(), slot.id, (int32_t) spec_tree.nodes.size(),
+                                                         (int32_t) slot.prompt.n_tokens(), step_ms);
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);

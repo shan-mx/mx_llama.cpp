@@ -2,6 +2,8 @@
 
 #include "llama.h"
 
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -35,14 +37,68 @@ struct common_draft_tree {
 // env SPEC_TREE_N: rows verified per step, the last sampled token included (0: linear drafts), the largest size with SPEC_TREE_GROW
 int32_t common_draft_tree_n();
 
+// Online hardware step-cost self-calibration and context-length scaling for 8-row MMA buckets {8, 16, 24, 32}
+// (inspired by incoai/splash StepCosts, Apache-2.0). Enabled via SPEC_TREE_GROW=auto.
+class common_draft_tree_step_costs {
+public:
+    static constexpr int32_t  kNumBuckets    = 4; // 8, 16, 24, 32
+    static constexpr double   kContextDecay  = 1.0 - 1.0 / 64.0;
+    static constexpr double   kBaseDecay     = 1.0 - 1.0 / 32.0;
+    static constexpr double   kMostOverPrice = 1.5;
+    static constexpr int32_t  kCalibSamples  = 3; // steady-state samples per bucket after 1 capture warmup
+    static constexpr uint64_t kWarmupSteps   = 4; // initial clock-ramp steps ignored before calibrating
+
+    common_draft_tree_step_costs();
+
+    static int32_t bucket_of(int32_t n_nodes) noexcept;
+    static int32_t nodes_of(int32_t bucket) noexcept { return (bucket + 1) * 8; }
+    static int32_t passes_of(int32_t n_nodes) noexcept { return (n_nodes + 7) / 8; }
+
+    // Returns a bucket size (8/16/24/32) during one-shot startup calibration, or 0 once calibrated.
+    int32_t calibration_target(int32_t max_nodes, int32_t ctx_tokens = 0) const noexcept;
+
+    // Predicted wall milliseconds for verifying `n_nodes` rows at `ctx_tokens` context length.
+    double predict_ms(int32_t n_nodes, int32_t ctx_tokens) const noexcept;
+
+    // Record measured wall time (ms) for a single-slot tree decode step.
+    void observe(int32_t n_nodes, int32_t ctx_tokens, double step_ms);
+
+    bool   calibrated(int32_t max_nodes) const noexcept;
+    double base_ms(int32_t bucket) const noexcept;
+    double context_ms_per_pass_1k() const noexcept { return per_pass_ms_; }
+
+private:
+    struct bucket_stat_t {
+        bool   warmed  = false;
+        int    samples = 0;
+        double sum_ms  = 0.0;
+        double weight  = 0.0;
+        double ref_ctx = 0.0;
+        double init_buf[kCalibSamples] = {};
+    };
+
+    double raw_base_ms(int32_t bucket) const noexcept;
+
+    std::array<bucket_stat_t, kNumBuckets> stats_{};
+    double   passes_times_excess_ = 0.0;
+    double   passes_squared_      = 0.0;
+    double   per_pass_ms_         = 0.0;
+    uint64_t seen_calls_          = 0;
+    uint64_t total_steps_         = 0;
+    uint64_t bucket_picks_[kNumBuckets] = {};
+    bool     log_enabled_         = false;
+};
+
 struct common_draft_tree_builder {
     static constexpr int K_MAX = 32; // candidates per lattice row
 
     struct options {
         int32_t n_nodes   = 16;
-        // env SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than
-        // this chance. The decision is made before that node is drawn, so it does not touch the losslessness
+        // env SPEC_TREE_GROW=a,b,c (or "auto"): a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than
+        // this chance, or when "auto", by maximizing E[accepted tokens] / measured_step_ms(bucket, ctx_tokens).
+        // The decision is made before that node is drawn, so it does not touch the losslessness
         float   grow[3]   = { 0.0f, 0.0f, 0.0f };
+        bool    auto_grow = false;
         int32_t depth_max = 99;
         bool    draw      = true;  // false: fixed candidates only (greedy targets)
         bool    fitted    = true;  // env SPEC_TREE_FIT: fitted probabilities, false: lattice softmax and a small table
@@ -70,7 +126,8 @@ struct common_draft_tree_builder {
     // tokens before id_last, only the part after the last call is indexed when the history grew
     void set_history(const std::vector<llama_token> & prompt, llama_token id_last);
 
-    common_draft_tree build(const lattice & lat, const options & opt, const draw_fn & draw) const;
+    common_draft_tree build(const lattice & lat, const options & opt, const draw_fn & draw,
+                            const common_draft_tree_step_costs * costs = nullptr, int32_t ctx_tokens = 0) const;
 
     bool load_model(const std::string & path);
 

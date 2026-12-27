@@ -81,9 +81,10 @@ int main(int argc, char ** argv) {
     walk({}, 1.0);
 
     common_draft_tree_builder builder;
-    auto opt = common_draft_tree_builder::options::from_env(); // SPEC_TREE_GROW
+    auto opt = common_draft_tree_builder::options::from_env(); // SPEC_TREE_GROW (incl. "auto")
     opt.n_nodes = N;
     opt.fitted  = fitted;
+    common_draft_tree_step_costs step_costs;
 
     const int K = 16, n_rows = 4;
     std::vector<float> lat(n_rows*K*(K + 1));
@@ -139,7 +140,7 @@ int main(int argc, char ** argv) {
                     }
                 }
                 return res;
-            });
+            }, opt.auto_grow ? &step_costs : nullptr, (int32_t) seen.size());
             if (broken) {
                 for (auto & n : tree.nodes) {
                     for (auto & e : n.q) {
@@ -158,6 +159,9 @@ int main(int argc, char ** argv) {
 
             std::vector<int32_t> path;
             const auto ids = common_sampler_sample_and_accept_tree(smpl.get(), ctx.get(), 0, tree, path);
+            if (opt.auto_grow) {
+                step_costs.observe((int32_t) tree.nodes.size(), (int32_t) seen.size(), 14.0 + 0.12 * tree.nodes.size());
+            }
             GGML_ASSERT(ids.size() == path.size());
             GGML_ASSERT(llama_memory_seq_keep_batch(mem, 0, path.data(), path.size()));
             for (size_t i = 1; i < path.size(); ++i) {
