@@ -379,9 +379,9 @@ static __device__ __forceinline__ float so_warp_sum(float v) {
 
 // Direct SoA p2 activations written by fused norm_add_norm (zero FP32 m.out write, zero separate u4_quantize_p2).
 static __global__ void __launch_bounds__(1024) smallops_norm_add_norm_p2(
-        const float * __restrict__ x, const float * __restrict__ w1,
-        const float * __restrict__ res, const float * __restrict__ w2,
-        float * __restrict__ sum,
+        const float * x, const float * __restrict__ w1,
+        const float * res, const float * __restrict__ w2,
+        float * sum,
         u4_act_p2_q * __restrict__ aq, u4_act_p2_s * __restrict__ as,
         const float eps1, const float eps2, const int nu, const int ncg_total, const int n_rows) {
     const int lane = threadIdx.x, u = threadIdx.y, row = blockIdx.x;
@@ -609,7 +609,7 @@ static bool so_match_norms(const ggml_cgraph * cgraph, const int i, so_norms & m
     memcpy(&m.eps1, n1->op_params, sizeof(float));
     memcpy(&m.eps2, n2->op_params, sizeof(float));
     m.last = g.at[g.n - 1];
-    return so_disjoint(m.sum, { m.x, m.res }, m.sum) && so_disjoint(m.out, { m.x, m.res }, m.out) && !ggml_cuda_tensors_overlap(m.sum, m.out);
+    return so_disjoint(m.sum, { m.x, m.res }, m.sum);
 }
 
 static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
@@ -630,7 +630,7 @@ static int so_fuse_norms(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
             aq.get(), as.get(), gplan.ncol, nullptr, 0.0f);
         return gplan.last - i;
     }
-    if (ggml_nrows(m.x) < 5) {
+    if (ggml_nrows(m.x) < 5 || !so_disjoint(m.out, { m.x, m.res }, m.out) || ggml_cuda_tensors_overlap(m.sum, m.out)) {
         return 0;
     }
     const ggml_cuda_kernel_launch_params params(dim3(ggml_nrows(m.x), 1, 1), dim3(1024, 1, 1), 0, ctx.stream());
